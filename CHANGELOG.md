@@ -39,6 +39,19 @@
 - **测试**：`unit.test.js` **333 全绿**（+1：版本化布局定位）。
 - **生效方式**：网关需重启加载新的 UA/X-IDE-Version 声明；**注意本轮尚未重启**，
   当前运行实例仍声明 5.11.3（上游对旧版本号的容忍窗口未知，建议尽快重启）。
+### Linux 反代专用启动脚本 `start-relay.sh`：只跑转发面，不跑后台任务
+
+- 新增 `start-relay.sh`：Linux/macOS 上以「纯转发模式」启动 —— 只提供 OpenAI /
+  Anthropic / Codex 兼容转发与账号池选号，不注册任何后台定时任务。
+- 实现方式：`src/index.js` 在 job 注册点新增总闸 `RELAY_ONLY=true`。原因：各 job 自带的
+  `*_ENABLED` 开关优先级是「文件 > env > 默认」，`output/.trae-api/*-settings.json` 里
+  写过 `enabled:true` 时 env 的 false 压不住（实测 balance-refresh / zcode-rewards /
+  qoder-rewards 仍会启动），故在注册点一处截断。
+- 不启动的后台任务：签到、token 临期扫描、保活、余额刷新、全量备份、成长中心、
+  ZCode / Qoder / Raccoon 奖励与保活、账号轮换、客户端凭据同步。
+- 仍保留：转发鉴权、账号池选号、转发链路里按请求触发的 token 续期（`ensureAuth`，
+  这是转发成功的一部分，不属于后台任务）、日志保留清理。
+- 用法：`./start-relay.sh`；端口/host 仍走 `.env`。
 
 ### WorkBuddy「7 个账号需重新登录」是误报：refreshToken 到期记录与凭据生命周期脱钩（2026-11-25）
 
