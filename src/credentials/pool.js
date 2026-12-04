@@ -611,7 +611,7 @@ function alertIfPoolEmpty() {
       && balanceOk(a)
       && hasCapacity(a));
     if (!all.length) {
-      notify('pool_empty', { message: 'no usable account in pool' }).catch(() => {});
+      notify('pool_empty', { message: 'no usable account in pool' }).catch(() => { });
     }
   } catch { /* best-effort */ }
 }
@@ -780,11 +780,11 @@ async function run(fn, opts = {}) {
     const sticky = store.get(opts.stickyAccountId);
     const now = Date.now();
     if (sticky && sticky.enabled && !inCooldown(sticky) && !modelCooling(sticky, opts.model)
-        && balanceOk(sticky) && hasCapacity(sticky)
-        && editionOk(sticky, opts.edition)
-        && now - (sticky.lastPickedAt || 0) >= minPickGapMs()
-        && recentCount(sticky.id) < rateWindowMax()
-        && stickyAllowed(sticky, opts.edition)) {
+      && balanceOk(sticky) && hasCapacity(sticky)
+      && editionOk(sticky, opts.edition)
+      && now - (sticky.lastPickedAt || 0) >= minPickGapMs()
+      && recentCount(sticky.id) < rateWindowMax()
+      && stickyAllowed(sticky, opts.edition)) {
       attempted.add(sticky.id);
       store.update(sticky.id, { lastPickedAt: Date.now() });
       markStart(sticky.id);
