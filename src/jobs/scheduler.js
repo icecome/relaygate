@@ -704,15 +704,17 @@ async function runModelProbe() {
               messages: [{ role: 'user', content: 'ping' }],
               stream: true,
             });
-          }, { maxSwitches: 2, edition: 'workbuddy' });
+          }, { maxSwitches: 2, edition: 'workbuddy', probe: true });
         } else {
-          // maxSwitches:2 —— PlanLimit 等账号级错误应换号再试
+          // probe:true —— 探测结论属于模型维度，不得写成账号级冷却。
+          // 此前 maxSwitches:2 会让 PlanLimit 在换号时把整池都盖上 quota 冷却
+          // （2026-12-02：7 个 Trae 账号被冷到次日 04:00，上游实测全部健康）。
           await pool.run(
             (accountId) => llmUtilsChat(
               normalizeTraeMessages([{ role: 'user', content: 'ping' }]),
               t.id, false, { accountId },
             ),
-            { maxSwitches: 2, edition: 'trae' },
+            { maxSwitches: 2, edition: 'trae', probe: true },
           );
         }
         availability.markUsable(t.id);
@@ -728,6 +730,11 @@ async function runModelProbe() {
         usable += 1;
         console.log(`[scheduler] probe ok ${t.id}`);
       } catch (e) {
+        // 探活结论一律属于「模型维度」：1005 PlanLimit 若被 classifyError 判成
+        // 'quota'，下游会当成账号额度耗尽去换号/冷号——而它只说明这个模型不在
+        // 当前套餐内。probe:true 已阻止写账号冷却，这里再补语义标记，
+        // 让任何复用这份错误的调用方也拿到正确分类。
+        e.modelScoped = true;
         // 池空/限流/网络属「本次没探成」，不是模型结论：不写状态表。
         // isPoolUnavailableError 兜底 pool.run 把池空 lastErr 原样抛出的形态——
         // 那条错误不带 POOL_UNAVAILABLE 标记，2026-11-13 它被当成模型结论写进

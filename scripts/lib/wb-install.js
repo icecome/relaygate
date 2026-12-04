@@ -28,10 +28,34 @@ function isFile(p) {
   try { return fs.statSync(p).isFile(); } catch { return false; }
 }
 
+function isDir(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
+/**
+ * 在安装目录下定位 app.asar，兼容两种布局：
+ *   1. 平铺：<install>/resources/app.asar（≤ 5.11.x）
+ *   2. 版本化：<install>/versions/<ver>/resources/app.asar（≥ 5.12.x）
+ *
+ * 5.12.3 起官方换成版本化布局，安装根下的 resources/ 整个消失——
+ * 旧实现只看平铺路径，探测会静默失败（`check-wb-fingerprint.js` 报
+ * 「本机未找到安装」而不是「版本漂移」，等于把升级事故伪装成未安装）。
+ * 版本化布局下可能有多个残留版本目录，取 mtime 最新的那个（正在用的）。
+ */
 function asarUnder(installDir) {
   if (!installDir) return null;
-  const p = path.join(installDir, 'resources', 'app.asar');
-  return isFile(p) ? p : null;
+  const flat = path.join(installDir, 'resources', 'app.asar');
+  if (isFile(flat)) return flat;
+  const versionsDir = path.join(installDir, 'versions');
+  if (!isDir(versionsDir)) return null;
+  let best = null;
+  for (const name of fs.readdirSync(versionsDir)) {
+    const p = path.join(versionsDir, name, 'resources', 'app.asar');
+    if (!isFile(p)) continue;
+    const m = fs.statSync(p).mtimeMs;
+    if (!best || m > best.m) best = { p, m };
+  }
+  return best ? best.p : null;
 }
 
 /** 从注册表值（DisplayIcon / UninstallString）里抠出 exe 路径。
@@ -119,4 +143,4 @@ function discoverAsar(opts = {}) {
     || (opts.legacy || fromLegacyDevPath)();
 }
 
-module.exports = { discoverAsar };
+module.exports = { discoverAsar, asarUnder };

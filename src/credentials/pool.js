@@ -628,7 +628,8 @@ function nextDayFourAmIso() {
  * 记录一次调用结果。
  * @param {string} id
  * @param {'ok'|'auth'|'network'|'5xx'|'rate_limit'|'quota'|'model'|'other'} kind
- * @param {{model?:string, message?:string}} [info] model=触发限流的模型；message=上游错误文案（用于解析精确恢复时刻）
+ * @param {{model?:string, message?:string, retryAfterMs?:number}} [info] model=触发限流的模型；
+ *   message=上游错误文案（解析精确恢复时刻）；retryAfterMs=上游 Retry-After 头（权威恢复窗口）
  */
 function record(id, kind, info = {}) {
   if (!id) return;
@@ -677,8 +678,11 @@ function record(id, kind, info = {}) {
 
   if (kind === 'rate_limit') {
     const model = info.model ? String(info.model) : null;
-    // 上游给出精确恢复时刻（「将在 … 重置」/「usage will reset at …」）则直接采用
-    const untilIso = parseRateLimitReset(info.message || '');
+    // 恢复时刻取值链：上游报文里的精确时刻 → 上游 Retry-After 头 → 本地指数退避。
+    // Retry-After 是服务端承诺，必须优先于本地估算；上限封顶防异常值把账号永久排掉。
+    const raMs = Number(info.retryAfterMs) > 0 ? Number(info.retryAfterMs) : 0;
+    const untilIso = parseRateLimitReset(info.message || '')
+      || (raMs ? new Date(Date.now() + Math.min(raMs, rateCooldownMaxMs())).toISOString() : null);
     if (model) {
       // 模型维度记录：只冷该模型，账号其余模型继续服务
       coolModel(a, model, untilIso ? { untilIso } : { durationMs: backoffMs((a.rateStreak || 0) + 1) });
@@ -762,7 +766,9 @@ function stickyAllowed(sticky, edition) {
 /**
  * 包装一次上游调用：选号 → 租约 → 调用 → 释放。
  * @param {Function} fn async (accountId) => result
- * @param {{maxSwitches?:number, stickyKey?:string, stickyAccountId?:string, edition?:'trae'|'workbuddy'}} opts
+ * @param {{maxSwitches?:number, stickyKey?:string, stickyAccountId?:string, edition?:'trae'|'workbuddy', probe?:boolean}} opts
+ *   probe=true 时结果不写入账号健康度（不冷却、不计 errorCount），并且失败立即上抛不换号。
+ *   探活链路必须用它：探测单个模型的结论不等于账号状态。
  */
 async function run(fn, opts = {}) {
   const maxSwitches = opts.maxSwitches ?? 3;
@@ -789,7 +795,7 @@ async function run(fn, opts = {}) {
         return { result, accountId: sticky.id };
       } catch (err) {
         const kind = classifyError(err);
-        record(sticky.id, kind, { model: opts.model, message: err.message });
+        record(sticky.id, kind, { model: opts.model, message: err.message, retryAfterMs: err.retryAfterMs });
         lastErr = err;
         // rate_limit 同样切换：账号已进入短冷却，继续重试只会重复 3004
         if (kind !== 'auth' && kind !== 'quota' && kind !== 'rate_limit') throw err;
@@ -833,8 +839,14 @@ async function run(fn, opts = {}) {
       return { result, accountId };
     } catch (err) {
       const kind = classifyError(err);
-      record(accountId, kind, { model: opts.model, message: err.message });
+      // 探测模式（opts.probe）：结论只代表「这个模型此刻能不能用」，
+      // 不能写成账号级冷却。1005 PlanLimit 在探测单个高配模型时必然出现，
+      // 而该账号其余模型完好——2026-12-02 实测 7 个 Trae 账号因此被整号冷到
+      // 次日 04:00，上游其实全部健康。
+      if (!opts.probe) record(accountId, kind, { model: opts.model, message: err.message, retryAfterMs: err.retryAfterMs });
       lastErr = err;
+      // 探测时不换号：换号只会给整池都盖上同样的结论，且掩盖真实原因。
+      if (opts.probe) throw err;
       // rate_limit 同样切换：账号已进入短冷却，继续重试只会重复 3004
       if (kind !== 'auth' && kind !== 'quota' && kind !== 'rate_limit') throw err;
       switches++;

@@ -87,6 +87,11 @@
 | `verify-wb-channel.js` / `verify-wb-failover.js` | 渠道身份回归、`11128` 降级行为（mock，本地） |
 | `dump-wb-request.js` / `e2e-wb-11128.js` | 抓网关自己发出的请求 / 端到端复现 `11128` |
 | `wb-asar.js` | WorkBuddy `app.asar` 只读探针（list / cat / dump / grep） |
+| `wb-asar-read.js` | 读任意 asar 的版本号 / 头集函数片段（`version`、`headers` 两种模式），客户端升级后取证用 |
+| `wb-header-diff.js` | 两版本 chat 面头名集合 diff + 形状位对比；有新增或形状变化时退出码 1，可接 CI |
+| `wb-developer-fix-verify.js` | 真实上游验证 developer→system 归一（11-19 11128 复发修复的回归锚） |
+| `wb-incident-join2.js` / `wb-effort-correlate.js` | DSH 请求 × 网关结果时间对齐、reasoningEffort 与 11128 的相关性 |
+| `wb-incident-replay.js` | 重放事故请求形状（含 `role:"developer"` 变体） |
 | `probe-raccoon-api.js` / `capture_raccoon.py` | Raccoon 运营面请求复放 / mitmproxy 抓包 addon |
 | `zcode-probe-now.js` / `zcode-credit-impact.js` / `zcode-verify-credit-isolation.js` / `zcode-e2e.js` | ZCode 套餐探测、积分口径影响分析、口径隔离回归、端到端 |
 | `verify-sse-heartbeat.js` | Trae 直连路径的静默心跳（结论见 `docs/05-incidents/incident-2026-11-25-traework-4054.md`） |

@@ -269,6 +269,20 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
       const err = new Error(`${config.upstreamChatPath} failed: ${resp.status} ${text}`);
       err.status = resp.status;
       err.bodyText = text;
+      // 上游限流头：Retry-After 是服务端对恢复窗口的权威承诺，优先于本地估算。
+      // 此前不读这个头，pool.record 只能按 RATE_COOLDOWN_MS 指数退避猜——
+      // 上游说 3 小时、本地猜 20 秒时会「到点即撞」。
+      // 两种合法形态：秒数（"10800"）与 HTTP-date（"Wed, 21 Oct 2026 07:28:00 GMT"）。
+      const raRaw = resp.headers.get('retry-after');
+      if (raRaw) {
+        const sec = Number(raRaw);
+        if (Number.isFinite(sec) && sec > 0) {
+          err.retryAfterMs = Math.round(sec * 1000);
+        } else {
+          const at = Date.parse(raRaw);
+          if (Number.isFinite(at) && at > Date.now()) err.retryAfterMs = at - Date.now();
+        }
+      }
       // 从 JSON 错误体提取业务码（如 {"code":4001}），供 isModelConfigError / classifyError 使用
       try {
         const parsed = JSON.parse(text);

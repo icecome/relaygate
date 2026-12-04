@@ -7,6 +7,39 @@
 
 ## Unreleased
 
+### WorkBuddy 客户端 5.12.3 指纹跟进 + 版本化安装布局适配（2026-12-04）
+
+- **客户端升级**：WorkBuddy 已升到 **5.12.3 / CLI 2.181.0**（安装于 12-03），
+  项目声明停在 5.11.3 / 2.176.0。已 `check-wb-fingerprint.js --update` 同步
+  appVersion/cliVersion，UA 模板手动改为 `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0`
+  （`--update` 只改前两个字段，UA 里的版本号是硬编码模板，必须手工核对）。
+- **安装布局变了，指纹检查曾静默失效**：5.12.3 起官方改用**版本化布局**，
+  `app.asar` 从 `<安装根>/resources/` 移到 `versions/<ver>/resources/`，
+  安装根下的 `resources/` 目录整个消失。`scripts/lib/wb-install.js#asarUnder`
+  只看平铺路径，于是 `check-wb-fingerprint.js` 报「本机未找到可用的 WorkBuddy 安装」
+  ——**把「版本漂移」伪装成「没装客户端」**，检查空转、退出码 0，没人会去更新声明。
+  这类静默失效比直接报错更危险（10-22 那批 962 条 11128 就是版本衰减未跟进）。
+  已改为：平铺优先、否则扫 `versions/*/resources/app.asar` 取 mtime 最新者，
+  并新增单测钉住两种布局（含多版本残留时取最新）。
+- **形状核对（不是只看版本号）**：版本号一致不等于形状一致——5.9.3 就新增过
+  `acp-connection-id` / `X-Agent-Runtime` / `X-Agent-Type`。本轮用新增的
+  `scripts/probes/wb-header-diff.js` 对比 5.11.3 → 5.12.3 的 chat 面头名集合：
+  **新增 0 个、移除 0 个**（唯一差异 `X-Date` 是 `Date.now()` 被正则误抓的片段），
+  `applyGatewayHeaders` / `buildConversationHeaders` / `applyTraceHeaders` 逐字未变，
+  `X-Agent-Intent: craft`、`X-Agent-Purpose: conversation`、`X-IDE-*` 兜底表全部照旧。
+  **结论：头集不需要改。**
+- **11128 语义未变**：5.12.3 码表仍是 `11128:{actions:[editInput],feedback:!0}`，
+  中英文案与 5.9.3 一致（「这次调用没通过渠道校验，可能不是官方客户端发出的」）。
+- **真实上游验证（新声明下）**：`wb-direct-chat.js deepseek-v4.1-flash 49` → HTTP 200；
+  `wb-developer-fix-verify.js` → developer 长指令 + 真实 tools **200**、system 对照 200，
+  11-19 的 developer 归一修复在新版本下继续有效。
+- **新增工具**：`scripts/probes/wb-asar-read.js`（读任意 asar 的版本 / 头集片段）、
+  `scripts/probes/wb-header-diff.js`（两版本头名集合 diff，有新增或形状变化时退出码 1，
+  可直接接 CI 或定时任务）。两者都支持传 asar 或已解出的 `.mjs`，便于拿历史版本对比。
+- **测试**：`unit.test.js` **333 全绿**（+1：版本化布局定位）。
+- **生效方式**：网关需重启加载新的 UA/X-IDE-Version 声明；**注意本轮尚未重启**，
+  当前运行实例仍声明 5.11.3（上游对旧版本号的容忍窗口未知，建议尽快重启）。
+
 ### WorkBuddy「7 个账号需重新登录」是误报：refreshToken 到期记录与凭据生命周期脱钩（2026-11-25）
 
 - **现象**：面板凭据池与总览同时报「7 个账号需重新登录」；按提示重新登录其中一个账号后，
@@ -86,6 +119,55 @@
 - **注意**：网关账号与官方客户端**很可能共用同一个上游账号**（实测 JWT `sub`
   完全相同）—— 网关把号撞进 3 小时风控，官方客户端会一起挂。
 - 完整取证：[incident-2026-11-25-raccoon-throttle-misdiagnosis.md](docs/05-incidents/incident-2026-11-25-raccoon-throttle-misdiagnosis.md)
+
+### 上下文窗口与输入守门：区分「物理窗口」和「网关软阈值」（2026-11-27）
+
+用户反馈「改了上下文输入为 340K 后对话频繁压缩」。复查发现两个概念被混为一谈：
+
+| 概念 | 含义 | 上游真值 |
+|---|---|---|
+| `context_window` | 模型**物理上**能装多少 token | **1,000,000**（model_catalog 实测） |
+| 单次输入守门 | 网关**主动拒绝**超过该值的请求 | 345,600（旧默认） |
+
+- **根因一：网关从不把真实窗口告诉客户端**。
+  `src/routes/models.js:217` 只在 `vm.contextWindow` 有值时才发 `context_length`，
+  而所有 raccoon 虚拟模型的该字段都是 `null` —— 客户端拿不到窗口，
+  只能用自己配置里的默认值（实测某 profile 写死 180,000），于是 18 万就开始压缩。
+- **根因二：单次守门的取值依据不牢**。旧值 345,600 是按「官方客户端最大
+  228,418 × 1.5」推的，那个 1.5 是拍的，不是上游规定。
+- **修复**：
+  1. `output/model-router.json`：`raccoon` / `deepseekv4` / `sn-v4` 三个虚拟模型的
+     `contextWindow` 及全部 raccoon 候选的 `contextWindow` 设为 **1000000**
+     （取自 `model_catalog` 的 `params.context_window`，是上游权威值）。
+     这样 `/v1/models` 会输出 `context_length: 1000000`，客户端不再过早压缩。
+  2. `DEFAULT_MAX_INPUT_TOKENS` 345,600 → **512,000**。依据改为实测分位
+     （707 次成功请求 p90=492,484 / p95=537,470），覆盖到 p90 以上。
+  3. `DEFAULT_HOURLY_UNCACHED_BUDGET` 3,000,000 → **8,000,000**。
+     基准：官方客户端 40.6 分钟 182 次、命中 97.3%、未缓存 959,677/小时，
+     8M = 8.3 倍余量，保证 1 小时长对话跑得完。
+- 新增默认值区间断言测试，防止以后拍脑袋调参。
+
+### 并发上限降到 1 反而制造了 52 个假 502（2026-11-27）
+
+昨天把 `DEFAULT_MAX_CONCURRENT` 从 3 降到 1，本意是「每账号串行，别在同一时刻
+堆多条长上下文」。今早实测暴露了新问题：
+
+- **现场**（`logs/2026-11-27/traffic.jsonl`，131 条）：131 次请求里 **52 个 502**，
+  错误文案全是「账号全部在冷却或并发已满」。
+- **关键指纹**：这些 502 的 `durationMs` 只有 **2~3ms** —— 毫秒级直接返回，
+  **一次上游请求都没发**。它们不是上游限流，是网关自己把请求扔了。
+- **根因**：`raccoon/dispatch.js#pickAccount` 里有一条
+  `inFlightOf(a.id) >= maxConcurrent → 排除该号`。并发上限降到 1 之后，
+  只要某账号有一条在途，第二条请求到达时 `usable` 直接为空 →
+  `pickAccount` 返回 null → `run()` 立刻抛 502，
+  **根本走不到 `limiter.acquire` 的 FIFO 排队逻辑**。
+- **修复**：
+  1. `pickAccount` 去掉并发排除 —— 并发控制交给 `limiter.acquire`
+     （满了是**排队等**，不是**拒绝**）；粘性分支同样去掉，粘性号忙时应排队等它，
+     跳号 = 换缓存池 = 11-25 事故形态。
+  2. `DEFAULT_MAX_CONCURRENT` 1 → **2**（对齐官方单会话峰值 2；
+     11-27 实测客户端 1 秒窗口峰值 5 条，靠队列消化即可）。
+- 新增回归用例 8 条，并对「并发排除」做了变异测试（加回去 → 测试必红）。
 
 ### 输入预算守门：单次超大 prompt 与累计实算 token 都会推账号进风控（2026-11-26）
 

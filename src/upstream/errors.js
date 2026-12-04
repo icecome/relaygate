@@ -135,7 +135,17 @@ function classifyError(err) {
   if (isContextLengthError(err)) return 'context_length';
   // 套餐额度耗尽（账号级额度问题）：应换号；额度与扣费口径对比见
   // docs/06-deliverables/comparisons/workbuddy-comparison-report.md
-  if (Number(err.upstreamCode) === CODE_PLAN_LIMIT || /PlanLimit|plan.?limit/i.test(msg)) return 'quota';
+  //
+  // 1005 PlanLimit 有两种语义，不能合并成 'quota'：
+  //   - 账号套餐整体失效 → 换号有效，'quota' 正确；
+  //   - 该模型不在本套餐内 → 换号无效、换模型有效，属 'model'。
+  // 探测单个高配模型（glm-5.4 / kimi-k3.1-pro / qwen4-max）时上游回的正是后者：
+  // 2026-12-02 有 7 个 Trae 账号因此被 pool.record 按 'quota' 冷到次日 04:00，
+  // 而同一账号其余模型完全可用、上游健康。err.modelScoped 由调用方标明该错误
+  // 属于「模型维度」；探测链路统一设它。
+  if (Number(err.upstreamCode) === CODE_PLAN_LIMIT || /PlanLimit|plan.?limit/i.test(msg)) {
+    return err.modelScoped ? 'model' : 'quota';
+  }
   if (err.status === 402 || /quota|积分已耗尽|余额不足|credits.?exhaust/i.test(msg)) return 'quota';
   // 小浣熊模型名不受支持（100004）：模型问题非账号问题，换候选即可。
   // 必须**先于** 'other' 兜底 —— 之前 6 位码被正则截断成 10000 匹配不上，

@@ -14,6 +14,8 @@ const auth = require('../auth');
 const { normalizeTraeMessages } = require('../transform/request');
 const { createStreamHandler } = require('../transform/sse');
 const { isTruncatedFinish } = require('../transform/finish');
+const { outputCapOf, maybeTruncatedFinish } = require('../transform/truncation');
+const catalog = require('../models/catalog');
 // 非流式分支仍用 runWithContinuation（客户端本来就要等整轮，无 TTFT 问题）；
 // 流式分支改为「首轮边收边发 + 仅 length 时追加」，见下方注释。
 const { runWithContinuation, buildContinueMessages, shouldContinue } = require('../transform/continue');
@@ -617,6 +619,20 @@ router.post('/v1/chat/completions', async (req, res) => {
   };
   resolvedPlatformTag = resolved.platform;
 
+  /*
+   * 输出触顶截断兜底（见 transform/truncation.js）。
+   * Trae dev 档在输出触顶时上报 finish_reason=stop 而非 length，AUTO_CONTINUE
+   * 因此不触发，客户端把半截回答当自然结束、agent 会话作废（2026-12-01 事故）。
+   * 这里按 usage 的输出 token 数 + 目录里的输出上限独立判定。目录有 10min 缓存；
+   * 查不到条目或上限未知时 outputCap=0，判据自动跳过，绝不猜测。
+   */
+  let outputCap = 0;
+  try {
+    const cat = await catalog.loadCatalog({ force: false });
+    const entry = (cat.models || []).find((m) => m && m.id === model);
+    outputCap = outputCapOf(entry, model);
+  } catch { /* 目录不可用：不启用兜底，安全降级为原行为 */ }
+
   if (stream !== false) {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -724,6 +740,16 @@ router.post('/v1/chat/completions', async (req, res) => {
       if (handler.sawIncompleteToolArgs && handler.sawIncompleteToolArgs()) {
         roundFinish = 'length';
         roundIncompleteTools = true;
+      } else {
+        // 输出触顶兜底：上游报 stop 但输出 token 已达上限时改写为 length，
+        // 让现有 AUTO_CONTINUE 循环续写，并向客户端如实标记 truncated。
+        // 残缺工具轮走上面的分支，不进入这里（有工具调用时判据本身也会跳过）。
+        roundFinish = maybeTruncatedFinish({
+          finishReason: roundFinish,
+          toolCalls: roundToolCalls,
+          usage: roundUsage,
+          maxOutputTokens: outputCap,
+        });
       }
       return { content: roundContent, finishReason: roundFinish, usage: roundUsage, toolCalls: roundToolCalls, incompleteTools: roundIncompleteTools };
     };
@@ -853,11 +879,20 @@ router.post('/v1/chat/completions', async (req, res) => {
           const d = (r.result && r.result.data) || {};
           const choice = (d.choices && d.choices[0]) || {};
           const msg = choice.message || {};
+          const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+          const usage = d.usage || null;
           return {
             content: msg.content || d.response || d.content || '',
-            finishReason: choice.finish_reason || 'stop',
-            toolCalls: Array.isArray(msg.tool_calls) ? msg.tool_calls : [],
-            usage: d.usage || null,
+            // 与流式分支同口径：输出触顶而上游报 stop 时改写为 length，
+            // 使 runWithContinuation 的续写循环正常触发。
+            finishReason: maybeTruncatedFinish({
+              finishReason: choice.finish_reason || 'stop',
+              toolCalls,
+              usage,
+              maxOutputTokens: outputCap,
+            }),
+            toolCalls,
+            usage,
           };
         },
       });

@@ -5473,4 +5473,41 @@ t('wb-install 探测：env 优先、失效回退、候选兜底、全空返回 n
   assert.strictEqual(d, null);
 });
 
+/*
+ * 2026-12-04 客户端 5.12.3 换成版本化布局：安装根下的 resources/ 整个消失，
+ * app.asar 移到 versions/<ver>/resources/。旧 asarUnder 只看平铺路径，
+ * 探测会静默失败并报「本机未找到安装」——把「版本漂移」伪装成「没装客户端」，
+ * 指纹检查因此空转（正是 10-22 那批 11128 的成因类型）。
+ */
+t('wb-install：版本化布局（versions/<ver>/resources/app.asar）也能定位', () => {
+  const os = require('os');
+  const fsm = require('fs');
+  const { asarUnder } = require('../../scripts/lib/wb-install');
+  const root = fsm.mkdtempSync(path.join(os.tmpdir(), 'wb-layout-'));
+  try {
+    // 平铺布局优先
+    fsm.mkdirSync(path.join(root, 'flat', 'resources'), { recursive: true });
+    fsm.writeFileSync(path.join(root, 'flat', 'resources', 'app.asar'), 'x');
+    assert.strictEqual(asarUnder(path.join(root, 'flat')), path.join(root, 'flat', 'resources', 'app.asar'),
+      '平铺布局保持原行为');
+
+    // 版本化布局：取 mtime 最新的那个版本目录
+    const inst = path.join(root, 'versioned');
+    for (const [ver, body] of [['5.11.3', 'old'], ['5.12.3', 'new']]) {
+      const dir = path.join(inst, 'versions', ver, 'resources');
+      fsm.mkdirSync(dir, { recursive: true });
+      fsm.writeFileSync(path.join(dir, 'app.asar'), body);
+      const past = new Date(ver === '5.11.3' ? Date.now() - 86400000 : Date.now());
+      fsm.utimesSync(path.join(dir, 'app.asar'), past, past);
+    }
+    assert.strictEqual(asarUnder(inst), path.join(inst, 'versions', '5.12.3', 'resources', 'app.asar'),
+      '多版本残留时取最新（正在用的那个）');
+
+    // 两处都没有 → null
+    assert.strictEqual(asarUnder(path.join(root, 'empty')), null);
+  } finally {
+    fsm.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 main();
