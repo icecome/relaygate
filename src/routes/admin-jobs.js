@@ -191,6 +191,25 @@ router.get('/rotate/status', admin, async (req, res) => {
         return { uid: a.uid, label: a.label, backup: a.backup, identity };
       }),
       heatmap: status,
+      /*
+       * 库里已启用、但 auth 目录还没有备份的账号（即「新增了但还没播种」）。
+       *
+       * 为什么必须下发：轮换只认 auth 目录里的备份，未播种的号在下面 accounts
+       * 里根本不出现。此前面板只会显示「共 N 个账号」，用户加了号却看不到它，
+       * 也拿不到任何解释——只能猜是不是没生效。
+       */
+      unseeded: (() => {
+        try { return rotate.listUnseededAccounts(); } catch { return []; }
+      })(),
+      /*
+       * 已播种但**没有客户端骨架**的账号：种子是最小骨架（uid/uin:null/region），
+       * 客户端拉起后可能不认登录态（项目实测记录过，见 rotate-seed 注释）。
+       * 这类号能进轮换、能切换 auth 文件，但切过去可能停在未登录页 ——
+       * 必须在用户点「切换」之前就说清楚，而不是让他从失败信息里反推。
+       */
+      noSkeleton: (() => {
+        try { return rotate.listAccountsWithoutSkeleton(); } catch { return []; }
+      })(),
       lastRotateAt: st.lastRotateAt || null,
       lastRotateOk: st.lastRotateOk ?? null,
       lastRotateFailed: st.lastRotateFailed ?? null,

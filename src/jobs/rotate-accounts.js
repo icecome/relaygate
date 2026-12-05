@@ -11,11 +11,7 @@ const { execFile } = require('child_process');
 const { writeJsonAtomic } = require('../lib/atomic-write');
 const { stateFile } = require('../lib/paths');
 const { sleep } = require('../lib/util');
-const variant = require('../platform/variant');
 const { AUTH_DIR, AUTH_FILE, resolveAuthDir, readUid, discoverAccounts } = require('./rotate-auth-dir');
-
-// 成长中心 host 与 workbuddy/cat-trip.js 同源，统一从 variant 取
-const GROWTH_HOST = variant.variantOf(variant.WORKBUDDY).hosts.growth;
 
 // auth 目录定位与账号发现已抽到 rotate-auth-dir.js：该能力与 rotate-seed 共用，
 // 留在本文件会形成 rotate-accounts 与 rotate-seed 的循环依赖。
@@ -51,7 +47,19 @@ async function verifyRefresh(acct) {
       refreshExpiresAt: r.refreshExpiresAt || null,
     };
   } catch (e) {
-    return { ok: false, reason: String(e.message || e).slice(0, 80) };
+    /*
+     * 失败原因要能直接指导处置，而不是让人去猜。
+     * 上游把「会话被吊销」表达成 401 + code=12153 + `invalid_grant: refresh token
+     * revoked`，原始串约 110 字符；此前统一截 80 字符，正好把最有用的
+     * `revoked` 截掉，面板只剩「刷新失败 HTTP 401」——与「网络抖动」无法区分。
+     * 这里先按语义归一，再兜底截断。
+     */
+    const raw = String((e && e.message) || e || '');
+    let reason;
+    if (e && e.revoked) reason = `refreshToken 已被上游吊销（${raw}）`;
+    else if (e && e.http === 401) reason = `续期被上游拒绝（${raw}）`;
+    else reason = raw;
+    return { ok: false, reason: reason.slice(0, 200), revoked: !!(e && e.revoked) };
   }
 }
 
@@ -350,10 +358,16 @@ function writeState(s) {
   writeJsonAtomic(STATE_FILE, s);
 }
 
-/** 若无任何可用备份，先从账号库生成种子备份（无需手动登录）。 */
+/** 播种缺失的账号备份（无需手动登录客户端）。
+ *
+ *  needed=true 表示「库里已启用、auth 目录无备份」的账号存在，即本次确有补播动作。
+ *  判定口径已从「目录里一个备份都没有」放宽到「有账号缺备份」——前者会让
+ *  新增账号在已有其他备份的机器上永远播不进去（见 rotateAllInner 同处注释）。
+ */
 function ensureSeedBackups() {
-  if (discoverAccounts().length > 0) return { needed: false, ...seedAll() };
-  return { needed: true, ...seedAll() };
+  const seedMod = require('./rotate-seed');
+  const missing = seedMod.listUnseededAccounts();
+  return { needed: missing.length > 0, missing, ...seedMod.seedAll() };
 }
 
 /** 切换 auth 主文件（覆盖式）。返回 {ok, msg}。
@@ -445,14 +459,24 @@ async function switchAccount(uid) {
 async function rotateAllInner() {
   const rs = require('./rotate-settings').getEffective();
   const stayMs = rs.stayMs > 0 ? rs.stayMs : SWITCH_WAIT_MS;
-  // 无备份时先由账号库生成种子，保证轮换可立即执行（无需手动登录客户端）
-  if (discoverAccounts().length === 0) {
-    try {
+  /*
+   * 播种时机（2026-12-05 修）：
+   * 原来只在「auth 目录一个备份都没有」时播种，于是**本项目新增的账号**
+   * 在已有其他备份的机器上永远不会被播种 —— 用户加了号、点了启用，
+   * 轮换列表里却始终看不到它（轮换只认 auth 目录里的备份）。
+   *
+   * 现在改为：只要有「库里已启用、目录里没有备份」的账号就补播。
+   * seedAll 自身对已有备份的号会 skip，所以这个判定不会重复写文件。
+   */
+  try {
+    const { listUnseededAccounts } = require('./rotate-seed');
+    const missing = listUnseededAccounts();
+    if (missing.length) {
       const seeded = require('./rotate-seed').seedAll();
-      console.log(`[rotate] seeded ${seeded.ok.length} backups from account store (skipped ${seeded.skipped.length}, failed ${seeded.failed.length})`);
-    } catch (e) {
-      console.error('[rotate] seed backups failed:', e.message);
+      console.log(`[rotate] seeded ${seeded.ok.length} backups for ${missing.length} unseeded account(s) (skipped ${seeded.skipped.length}, failed ${seeded.failed.length})`);
     }
+  } catch (e) {
+    console.error('[rotate] seed backups failed:', e.message);
   }
   let accounts = discoverAccounts();
   // 排除名单
@@ -723,7 +747,6 @@ async function waitForIdentity(uid, timeoutMs) {
  */
 async function checkStatus() {
   const store = require('../credentials/store');
-  const wbAuth = require('../workbuddy/auth');
   const auth = require('../auth');
   const growth = require('../workbuddy/cat-trip');
   const accounts = store.list().filter((a) => a.edition === 'workbuddy');
@@ -733,17 +756,21 @@ async function checkStatus() {
     try { e = await auth.ensureAuth(a.id); } catch { /* 用库里的 token */ }
     const info = { accessToken: e.token || a.token, uid: e.userId || a.userId, region: 'cn' };
     try {
-      const r = await fetch(GROWTH_HOST + '/activity/growth/heatmap', {
-        headers: wbAuth.authHeaders(info, {
-          'Accept': 'application/json, text/plain, */*',
-          'X-Product-Code': 'workbuddy',
-          'Origin': GROWTH_HOST,
-          'Referer': GROWTH_HOST + '/profile/growth-center',
-        }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const j = await r.json();
-      const t = (j.data && j.data.today) || {};
+      /*
+       * 走 cat-trip 的封装，而不是自己拼 fetch + r.json()（2026-12-05 修）。
+       *
+       * 此前这里是裸 `fetch(...)` 后直接 `await r.json()`：token 失效时上游
+       * 回的是 APISIX 的 **HTML** 401 页（content-type: text/html），JSON.parse
+       * 抛 `Unexpected token '<', "<html> <h"... is not valid JSON`，被外层 catch
+       * 原样塞进 `error`，面板「说明」列就显示成这串 JSON 报错。
+       *
+       * 四种失败（401 失效 / 非 JSON / code≠0 / 网络异常）在 doReq 里已经被
+       * 区分成不同 reason，这里只需如实透出，不再自己猜状态码。
+       */
+      const hm = await growth.fetchHeatmap(info);
+      if (!hm.ok) throw new Error(hm.reason || '热力墙查询失败');
+      const t = hm.today || {};
+      const score = Number(t.score) || 0;
       const level = (s) => s <= 0 ? '尚未登场' : s <= 10 ? '轻轻路过' : s <= 30 ? '持续输出' : s <= 60 ? '效率拉满' : '卷王模式';
 
       /*
@@ -787,8 +814,8 @@ async function checkStatus() {
 
       out.push({
         accountId: a.id, label: a.label, uid: a.userId,
-        score: t.score ?? 0, isActive: !!t.is_active,
-        level: level(t.score || 0), statusText: t.status_text || '',
+        score, isActive: !!t.isActive,
+        level: level(score), statusText: t.statusText || '',
         streakDays,
         streakNextTier,
         streakNextTierRemaining,
@@ -837,6 +864,8 @@ module.exports = {
   readState,
   ensureSeedBackups,
   seedAll: (opts) => require('./rotate-seed').seedAll(opts),
+  listUnseededAccounts: () => require('./rotate-seed').listUnseededAccounts(),
+  listAccountsWithoutSkeleton: () => require('./rotate-seed').listAccountsWithoutSkeleton(),
   resolveAuthDir,
   isClientRunning,
   probeClientRunning,

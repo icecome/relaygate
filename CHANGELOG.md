@@ -7,6 +7,54 @@
 
 ## Unreleased
 
+### 账号轮换：新增账号进不了轮换 + 失效账号显示成 JSON 解析报错（2026-12-05）
+
+- **现象一**：账号轮换页有 4 行「说明」列显示
+  `Unexpected token '<', "<html> <h"... is not valid JSON`，「当日活跃」「连登」全是 `—`。
+- **现象二**：本项目新增的 WorkBuddy 账号，在账号轮换页看不到、也不参与轮换。
+- **现象一的根因**：`checkStatus()` 用裸 `fetch` 打成长中心 heatmap，然后直接 `r.json()`。
+  token 失效时上游回的是 **APISIX 的 HTML 401 页**（`content-type: text/html`，251 字节），
+  `JSON.parse` 抛 SyntaxError，原文被塞进「说明」列。用户看到的是解析器报错，
+  而不是「登录态失效」。已改为走 `cat-trip.fetchHeatmap()`（`doReq` 里本就把
+  401 / 非 JSON / code≠0 / 网络异常分成不同 reason），现在显示
+  **`token 无效或已过期（HTTP 401）`**。
+- **现象二的根因**：轮换只认客户端 auth 目录里的备份，而播种判据是
+  「目录里一个备份都没有」（`rotate-accounts.js#rotateAllInner`）。已有其他备份的机器上，
+  新加的号永远播不进去，轮换列表里也就永远没有它。已改为按
+  **「库里已启用、目录里没有备份」** 判定（新增 `rotate-seed.listUnseededAccounts()`），
+  `ensureSeedBackups()` 同口径。
+- **面板显式提示**：`/rotate/status` 新增 `unseeded`（已启用未播种，含缺 uid 的号）与
+  `noSkeleton`（已播种但无客户端骨架）两个字段，轮换页右上角直接给出
+  「N 个已启用账号未播种，点『生成种子』纳入轮换」和
+  「N 个账号缺客户端骨架，建议先在客户端登录一次」。
+  第二条对应项目已知限制：`pickSkeleton` 只接受「同 uid + 带 uin」的客户端备份，
+  本机从未登录过的号只能落到最小骨架（`uid/uin:null/region`），
+  而最小骨架会让客户端拉起后 `observation` 无 identity、不认登录态。
+- **续期加单飞（single-flight）**：上游 refreshToken 单次使用，旧值被再次提交会被判
+  「token 重用」，触发 `invalid_grant: refresh token revoked` 并**整族连坐**
+  （2026-12-05 实测：4 个账号的全部历史世代 refreshToken 均回 12153）。
+  而本项目有 7 条链路会同时续期同一账号（转发前 ensureAuth、成长中心、签到、
+  余额刷新、每日保活、15 分钟 token sweep、轮换前 verifyRefresh）。
+  `workbuddy/auth.js#refresh()` 现按 refreshToken 指纹合并并发请求，
+  同一 rt 同一时刻只发一次上游，失败不缓存（下一轮仍会重试）。
+- **续期失败信息可指导处置**：上游失败回包是 `{code, msg}`，旧代码只读
+  `message` / `ResponseMetadata.Message`（都不存在），错误退化成光秃秃的
+  「刷新失败 HTTP 401」。现在带 `code=12153` 与 `revoked` 语义，
+  轮换侧还会归一成 **`refreshToken 已被上游吊销（…）`**，
+  不再把「会话被吊销」和「网络抖动」混为一谈（原截断 80 字符正好把 `revoked` 截掉）。
+- **连登文案透传**：`fetchHeatmap` 补 `statusText`（上游 `today.status_text`），
+  轮换页「说明」列恢复显示「轻轻路过 · 今日已活跃，继续点亮成长热力墙」。
+  此前 `checkStatus` 读的是原始 JSON 的 `status_text`，改走封装后必须显式透传，
+  否则该列会退化成只有档位。
+- **测试**：新增 `src/test/rotate-seed-coverage.test.js`（16 断言，`npm run test:rotate-seed`）
+  钉住：未播种判定口径、播种后可被 `discoverAccounts` 发现、无骨架账号上报、
+  401 不出现 JSON 解析报错、`statusText` 透传、续期单飞与失败不缓存、
+  错误信息带业务码与 revoked 语义。`unit.test.js` 仍为 333（含 1 个与本次无关的
+  预存在失败：`buildAccountFromLocal` 依赖本机 ZCode 客户端，干净树上同样失败）。
+- **运维提醒**：本轮修复不改变「refreshToken 已被吊销」的账号状态 ——
+  实测有 4 个 WorkBuddy 账号的全部世代 rt 均被上游吊销，**需在客户端重新登录**
+  （登录后 `auth-sync` 会自动同步回库，无需手工导入）。
+
 ### WorkBuddy 客户端 5.12.3 指纹跟进 + 版本化安装布局适配（2026-12-04）
 
 - **客户端升级**：WorkBuddy 已升到 **5.12.3 / CLI 2.181.0**（安装于 12-03），

@@ -420,7 +420,14 @@ async function fetchHeatmap(info) {
       hasNewBuddy: c.has_new_buddy === true,
     })),
     today: r.data.today && typeof r.data.today === 'object'
-      ? { date: r.data.today.date || null, score: Number(r.data.today.score) || 0, isActive: !!r.data.today.is_active }
+      ? {
+        date: r.data.today.date || null,
+        score: Number(r.data.today.score) || 0,
+        isActive: !!r.data.today.is_active,
+        // 上游的档位文案（如「今日已活跃，继续点亮成长热力墙」）。
+        // 轮换页「说明」列直接展示它，与 score 派生的 level 拼在一起。
+        statusText: r.data.today.status_text || '',
+      }
       : null,
     updatedAt: r.data.updated_at || null,
   };

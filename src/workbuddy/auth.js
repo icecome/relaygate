@@ -314,16 +314,50 @@ async function verify(info) {
 /**
  * 刷新 token：POST /v2/plugin/auth/token/refresh（X-Refresh-Token 头，空体 {}）。
  * 返回 {accessToken, refreshToken, expiresAt(ISO)}。
+ *
+ * ## 为什么必须单飞（single-flight）
+ *
+ * 上游 refreshToken 是**单次使用**的：每换一次就作废旧值，且旧值被再次提交会被
+ * 判定为「token 重用」，触发 `invalid_grant: refresh token revoked` 并**整族连坐**
+ * ——同一登录会话（JWT 的 sid）下所有世代一起作废（2026-12-05 实测：4 个账号
+ * 的全部历史世代 refreshToken 均回 12153）。
+ *
+ * 而本项目有多条链路会同时续期同一账号：转发前 ensureAuth、成长中心、签到、
+ * 余额刷新、每日保活、15 分钟一次的 token sweep、轮换前的 verifyRefresh。
+ * 两路同时读到同一份账号记录就会 POST 同一个 rt，第二个请求即是「重用」。
+ *
+ * 因此按 refreshToken 指纹合并并发请求：同一 rt 在同一时刻只发出一次，
+ * 所有调用方共享同一个 Promise 结果。指纹只用于内存 Map 的键，不落盘、不打印。
  */
-async function refresh(refreshToken) {
+const _refreshInflight = new Map();
+
+/** rt 的短指纹（仅作内存去重键，不可逆、不入日志）。 */
+function refreshKey(refreshToken) {
+  const s = String(refreshToken || '');
+  if (!s) return '';
+  return crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
+}
+
+async function refreshOnce(refreshToken) {
   const headers = authHeaders({ region: 'cn' }, { 'X-Refresh-Token': String(refreshToken || '').slice(0, 4096) });
   delete headers.Authorization; // 刷新端点用 X-Refresh-Token，不带旧 Bearer
   const r = await request(REFRESH_URL, { headers, body: JSON.stringify({}) });
   const data = (r.json && r.json.data) || null;
   if (r.status !== 200 || !data || !(data.accessToken || data.access_token)) {
     const meta = (r.json && r.json.ResponseMetadata) || {};
-    const msg = (r.json && r.json.message) || meta.Message || '';
-    throw new Error(`刷新失败 HTTP ${r.status} ${msg}`.trim());
+    /*
+     * 上游失败回包是 {code, msg}（如 12153 / "…refresh token revoked"），
+     * 而旧代码只读 message / ResponseMetadata.Message —— 两者都不存在，
+     * 于是错误信息退化成光秃秃的「刷新失败 HTTP 401」，看不出是「被吊销」
+     * 还是「网络问题」，用户只能去猜要不要重新登录。
+     */
+    const bizCode = r.json && r.json.code != null ? Number(r.json.code) : null;
+    const msg = (r.json && (r.json.msg || r.json.message)) || meta.Message || '';
+    const err = new Error(`刷新失败 HTTP ${r.status}${bizCode != null ? ` code=${bizCode}` : ''}${msg ? ` ${msg}` : ''}`.trim());
+    err.code = bizCode;
+    err.http = r.status;
+    err.revoked = /revoked|invalid_grant/i.test(String(msg));
+    throw err;
   }
   const accessToken = data.accessToken || data.access_token;
   const nextRefreshToken = data.refreshToken || data.refresh_token || refreshToken;
@@ -345,6 +379,20 @@ async function refresh(refreshToken) {
     expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString(),
     refreshExpiresAt: refreshExpiresAtMs ? new Date(refreshExpiresAtMs).toISOString() : null,
   };
+}
+
+function refresh(refreshToken) {
+  const key = refreshKey(refreshToken);
+  if (!key) return refreshOnce(refreshToken);
+  const hit = _refreshInflight.get(key);
+  if (hit) return hit;
+  const p = refreshOnce(refreshToken).finally(() => {
+    // 只在仍是自己时才删：期间可能有新的同 key 请求挂上来（理论上不会，
+    // 因为 key 就是 rt 指纹，但保留这层判断可避免误删后来者）
+    if (_refreshInflight.get(key) === p) _refreshInflight.delete(key);
+  });
+  _refreshInflight.set(key, p);
+  return p;
 }
 
 /** 上游业务码：今日已签到（实测 HTTP 200 / code=10001）。 */

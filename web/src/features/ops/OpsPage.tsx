@@ -1395,25 +1395,65 @@ const rotateRows = useMemo(() => {
               flush
               actions={
                 /*
-                 * 「连登」整列都是短横线时，这里给出一次性的诊断结论。
-                 * 只统计「没有行级错误、但 streakDays 为 null」的行：
-                 * 行级错误由「说明」列各自展示原因，不该混进这条汇总。
+                 * 两条一次性诊断结论，只在该出现时出现：
+                 *   1. 有账号已启用但还没播种（轮换里看不到它）——必须先说，
+                 *      否则用户会以为「加了号没生效」；
+                 *   2. 「连登」整列都是短横线时的汇总原因。
+                 *      只统计「没有行级错误、但 streakDays 为 null」的行：
+                 *      行级错误由「说明」列各自展示原因，不该混进这条汇总。
                  */
-                (() => {
-                  const blank = rotateRows.filter((r) => !r.error && r.streakDays == null);
-                  if (!blank.length) return null;
-                  const reason = blank.find((r) => r.streakReason)?.streakReason;
-                  return (
-                    <span
-                      className="text-aux"
-                      style={{ color: 'var(--rg-state-warning)' }}
-                      title={blank.map((r) => `${r.label || r.uid}：${r.streakReason || '未取到'}`).join('\n')}
-                    >
-                      {blank.length}/{rotateRows.length} 个账号未取到连登
-                      {reason ? `：${reason.slice(0, 40)}` : ''}
-                    </span>
-                  );
-                })()
+                <>
+                  {(() => {
+                    const unseeded = rotateStatus.data?.unseeded ?? [];
+                    if (!unseeded.length) return null;
+                    const noUid = unseeded.filter((u) => !u.uid);
+                    return (
+                      <span
+                        className="text-aux"
+                        style={{ color: 'var(--rg-state-warning)' }}
+                        title={unseeded
+                          .map((u) =>
+                            `${u.label || u.accountId}：${u.uid ? 'auth 目录无备份' : '账号缺 uid，无法生成种子'}`,
+                          )
+                          .join('\n')}
+                      >
+                        {unseeded.length} 个已启用账号未播种
+                        {noUid.length ? `（其中 ${noUid.length} 个缺 uid）` : ''}
+                        ，点「生成种子」纳入轮换
+                      </span>
+                    );
+                  })()}
+                  {(() => {
+                    const noSkel = rotateStatus.data?.noSkeleton ?? [];
+                    if (!noSkel.length) return null;
+                    return (
+                      <span
+                        className="text-aux"
+                        style={{ color: 'var(--rg-state-warning)' }}
+                        title={noSkel
+                          .map((u) => `${u.label || u.accountId}：无客户端骨架（uin 缺失），切过去客户端可能不认登录态`)
+                          .join('\n')}
+                      >
+                        {noSkel.length} 个账号缺客户端骨架，建议先在客户端登录一次
+                      </span>
+                    );
+                  })()}
+                  {(() => {
+                    const blank = rotateRows.filter((r) => !r.error && r.streakDays == null);
+                    if (!blank.length) return null;
+                    const reason = blank.find((r) => r.streakReason)?.streakReason;
+                    return (
+                      <span
+                        className="text-aux"
+                        style={{ color: 'var(--rg-state-warning)' }}
+                        title={blank.map((r) => `${r.label || r.uid}：${r.streakReason || '未取到'}`).join('\n')}
+                      >
+                        {blank.length}/{rotateRows.length} 个账号未取到连登
+                        {reason ? `：${reason.slice(0, 40)}` : ''}
+                      </span>
+                    );
+                  })()}
+                </>
               }
             >
               {rotateStatus.loading && !rotateStatus.data ? (

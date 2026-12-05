@@ -556,9 +556,32 @@ export interface RotateStatus {
   authDir?: string;
   accounts?: RotateAccount[];
   heatmap?: RotateHeatmapRow[];
+  /**
+   * 库里已启用、但 auth 目录还没有备份的账号（新增后尚未播种）。
+   *
+   * 轮换只认 auth 目录里的备份，未播种的号不会出现在 accounts 里。
+   * 面板据此给出「有 N 个账号未播种」的显式提示，而不是让用户对着
+   * 「共 N 个账号」自己数少了谁。
+   */
+  unseeded?: RotateUnseededAccount[];
+  /**
+   * 已播种但**没有客户端骨架**的账号。
+   *
+   * 这类号的种子是最小骨架（uid / uin:null / region），客户端拉起后可能
+   * 不认登录态（项目实测记录过）。能进轮换、能切换 auth 文件，但切过去
+   * 可能停在未登录页 —— 面板在用户点「切换」前就要说清楚。
+   */
+  noSkeleton?: RotateUnseededAccount[];
   lastRotateAt?: string | null;
   lastRotateOk?: boolean | null;
   lastRotateFailed?: number | null;
+}
+
+/** 未播种账号：uid 为 null 表示库里缺 userId，无法生成种子。 */
+export interface RotateUnseededAccount {
+  accountId: string;
+  label?: string | null;
+  uid?: string | null;
 }
 
 /**

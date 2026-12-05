@@ -166,4 +166,71 @@ function seedAll(opts = {}) {
   return { ok, skipped, failed, total: accounts.length };
 }
 
-module.exports = { seedAll, seedAccount, hasBackupFor, AUTH_DIR, AUTH_FILE };
+/**
+ * 库里已启用、但 auth 目录**没有**备份的 WorkBuddy 账号（即「新增账号尚未播种」）。
+ *
+ * 为什么需要这个判定：轮换只认 auth 目录里的备份（discoverAccounts），
+ * 而播种此前只在「目录里一个备份都没有」时触发。于是「本项目新增一个 WB 账号」
+ * 在已有其他备份的机器上永远不会被播种，轮换列表里也就永远看不到它——
+ * 用户加了号、点了启用，却只能在面板上看到旧的几个。
+ *
+ * 判定口径与 seedAccount 的 hasBackupFor 保持一致（含当前 auth 主文件）。
+ * @returns {{accountId:string,label:string,uid:string|null}[]}
+ */
+function listUnseededAccounts() {
+  const accounts = store.list().filter((a) => a.edition === 'workbuddy' && a.enabled);
+  const missing = [];
+  for (const a of accounts) {
+    const full = store.get(a.id) || a;
+    const uid = String(full.userId || '');
+    if (!uid) {
+      // 缺 userId 的号无法播种，也要报出来（否则用户在轮换页只看到「少了几个号」）
+      missing.push({ accountId: a.id, label: a.label, uid: null });
+      continue;
+    }
+    if (!hasBackupFor(uid)) missing.push({ accountId: a.id, label: a.label, uid });
+  }
+  return missing;
+}
+
+/**
+ * 库里已启用、但**没有客户端骨架**可借的 WorkBuddy 账号。
+ *
+ * 为什么要单独报：种子能写出来，不代表客户端认。
+ * `pickSkeleton` 只接受「同 uid + 带 uin」的客户端备份；本机从未登录过的号
+ * 只能落到最小骨架（uid/uin:null/region 三个字段），而项目实测记录过
+ * 「最小骨架 → 客户端拉起后 observation 无 identity，不认登录态」
+ * （见 seedAccount 注释与 docs/workbuddy-risk-control-2026-10-22.md）。
+ *
+ * 也就是说：这类号能进轮换列表、能切换 auth 文件，但切过去客户端可能停在
+ * 未登录页。这个结论必须让用户在点「切换」之前就看到，而不是等切换后
+ * 从「登录态未变为该账号」的失败信息里反推。
+ *
+ * 处置建议只有一个：先在客户端真实登录一次该账号，让它写出完整 .info
+ * （auth-sync 会自动同步回库），之后轮换就稳了。
+ * @returns {{accountId:string,label:string,uid:string}[]}
+ */
+function listAccountsWithoutSkeleton() {
+  const accounts = store.list().filter((a) => a.edition === 'workbuddy' && a.enabled);
+  const out = [];
+  for (const a of accounts) {
+    const full = store.get(a.id) || a;
+    const uid = String(full.userId || '');
+    // 缺 uid 的号已在 listUnseededAccounts 里报过，这里不重复
+    if (!uid) continue;
+    // 还没播种的号由「未播种」那条提示负责，两条提示不该指向同一个号
+    if (!hasBackupFor(uid)) continue;
+    if (!pickSkeleton(uid)) out.push({ accountId: a.id, label: a.label, uid });
+  }
+  return out;
+}
+
+module.exports = {
+  seedAll,
+  seedAccount,
+  hasBackupFor,
+  listUnseededAccounts,
+  listAccountsWithoutSkeleton,
+  AUTH_DIR,
+  AUTH_FILE,
+};
