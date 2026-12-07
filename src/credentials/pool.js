@@ -20,8 +20,20 @@ const COOL_AUTH_MS = 10 * 60 * 1000;
 const COOL_5XX_MS = 5 * 60 * 1000;
 const COOL_THRESHOLD = 5;
 const MAX_ERROR_COUNT = 50;
-const WAIT_TIMEOUT_MS = 30_000; // 等号最长等待，超过则放弃
 const WAIT_CAPACITY_PROBE_MS = 200; // 在途满时的探测步长（无法精确预测完成时刻）
+
+/**
+ * 等号最长等待时长。
+ *
+ * 默认 30s，可用 `POOL_WAIT_TIMEOUT_MS` 覆盖。之所以要能调：滚动窗口
+ * （`RATE_WINDOW_MS`）打满时，等待时长可能逼近窗口长度本身，而默认窗口也是
+ * 30s —— 两者相等意味着「窗口刚被打满的那一瞬间来的请求，必然等不到释放」。
+ * 想放宽背压容忍度就把它调到大于 `RATE_WINDOW_MS`。
+ */
+function waitTimeoutMs() {
+  const n = Number(process.env.POOL_WAIT_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 30_000;
+}
 
 /** 模型级冷却的指数退避基数与封顶（6004 类：上游未给恢复时刻时用）。 */
 const MODEL_COOL_BASE_MS = 60 * 1000;
@@ -81,8 +93,23 @@ function enqueueWaiter(opts) {
     const timer = setTimeout(() => {
       removeWaiter(id);
       resolve({ reason: 'timeout' });
-    }, WAIT_TIMEOUT_MS);
+    }, waitTimeoutMs());
     waiters.push({ id, opts, resolve, timer, enqueuedAt: Date.now() });
+    /*
+     * 入队即安排唤醒。
+     *
+     * 这是**纯时间型阻塞的唯一放行路径**。wakeWaiters() 的三个入口
+     * （release / record('ok') / unfreezeIfHealthy）全是事件驱动：账号完成一次
+     * 请求、或某个账号被解冻。当整池被滚动窗口占满（RATE_WINDOW_MAX 打满）
+     * 而此刻**没有任何在途请求**时，这三条路径一条都不会触发 —— 池里没有
+     * 回调，窗口到期也不产生事件，于是等待者只能睡满等待超时（默认 30s）被判池空。
+     *
+     * 2026-12-07 实测：02:26:24.879 两个请求入队，当时在途 0、8 个 WorkBuddy
+     * 账号全部 2/2，最早槽位 0.55 秒后释放，请求却等了 30.01 秒拿 429。
+     * 历史同形态：11-10 / 11-20 / 11-24 / 11-25 / 12-02 / 12-03 共 26 次（不含今日 2 次），
+     * 时长全部是 30s 整 —— 走的都是这条等待超时，不是上游限流。
+     */
+    scheduleWake();
   });
 }
 
@@ -109,7 +136,15 @@ function wakeWaiters() {
     head.resolve({ reason: 'ready' });
     woken++;
   }
-  if (waiters.length && woken === 0) scheduleWake();
+  /*
+   * 只要队列里还有人，就必须留下一次定时唤醒 —— 不论本轮唤醒了几个。
+   *
+   * 原条件是 `woken === 0`，漏掉「唤醒了一部分、剩下的等的是时间型约束」这一档：
+   * 比如 2 个等待者、1 个账号解冻，队首被唤醒后队尾仍在等冷却到期或滚动窗口，
+   * 而此时池里已没有在途请求可以再触发 release()，队尾就睡满 30s 被判池空。
+   * 时间型阻塞不产生事件，定时器是唯一兜底。
+   */
+  if (waiters.length) scheduleWake();
   return woken;
 }
 
@@ -179,17 +214,32 @@ function nextAvailableIn(opts = {}) {
 }
 
 let _wakeTimer = null;
+let _wakeTimerFor = null; // 该定时器服务的队首 id
 
-/** 安排一次精确定时唤醒（去重，多个等待者共用一个定时器）。 */
+/**
+ * 安排一次精确定时唤醒（去重，多个等待者共用一个定时器）。
+ *
+ * 去重键是**队首 id**，不只是「有没有定时器」：队首变化时，旧定时器瞄准的是
+ * 前一个等待者的约束解除时刻，可能比新队首需要的时间晚得多（例如旧队首等 10s
+ * 冷却，新队首只需 1s）。只判 `_wakeTimer` 非空会把新队首拖到旧时刻。
+ */
 function scheduleWake() {
-  if (_wakeTimer || !waiters.length) return;
-  const delay = nextAvailableIn(waiters[0].opts);
+  if (!waiters.length) return;
+  const head = waiters[0];
+  if (_wakeTimer && _wakeTimerFor === head.id) return; // 已为该队首排过
+  const delay = nextAvailableIn(head.opts);
   if (delay === null) return; // 无账号可救，交由等待者超时处理
+  if (_wakeTimer) {
+    clearTimeout(_wakeTimer);
+    _wakeTimer = null;
+  }
+  _wakeTimerFor = head.id;
   // 不 unref：唤醒定时器是排队者的唯一放行路径，被 unref 会在进程空闲时丢失
   _wakeTimer = setTimeout(() => {
     _wakeTimer = null;
+    _wakeTimerFor = null;
     if (waiters.length) wakeWaiters();
-  }, Math.min(Math.max(delay, 0) + 5, WAIT_TIMEOUT_MS));
+  }, Math.min(Math.max(delay, 0) + 5, waitTimeoutMs()));
 }
 
 /** 队列快照（诊断 / 压测观测用）。 */
@@ -814,7 +864,7 @@ async function run(fn, opts = {}) {
   // 池满载或节流时进入 FIFO 等待队列，由 release() 事件或精确定时唤醒；
   // 队列有上限，超出直接 429，避免连接无限堆积。
   let switches = 0;
-  const deadline = Date.now() + WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + waitTimeoutMs();
   while (Date.now() < deadline) {
     const acct = pick(null, { exclude: Array.from(attempted), edition: opts.edition, model: opts.model });
     if (!acct) {
