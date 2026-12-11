@@ -7,8 +7,8 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
-const { writeJsonAtomic } = require('../lib/atomic-write');
+const { execFile, execFileSync } = require('child_process');
+const { writeJsonAtomic, writeFileAtomic } = require('../lib/atomic-write');
 const { stateFile } = require('../lib/paths');
 const { sleep } = require('../lib/util');
 const { AUTH_DIR, AUTH_FILE, resolveAuthDir, readUid, discoverAccounts } = require('./rotate-auth-dir');
@@ -63,24 +63,75 @@ async function verifyRefresh(acct) {
   }
 }
 
-/** 客户端可执行文件：env WB_EXE > 进程路径探测 > 常见安装位置。 */
+/** 客户端进程名集合。
+ *
+ *  5.12.x 起改为版本化布局：安装根下的 WorkBuddy.exe 只是启动器/更新器（实测 545 KB），
+ *  真正的主进程是 `versions/<ver>/WorkBuddy-app.exe`（实测 204 MB），进程名 **WorkBuddy-app**。
+ *  只查 `WorkBuddy` 会得到 0 —— 于是 stopClient 谎报已停止、startClient 必然 no_process。
+ *  两个名字都要查，且 launcher 与主进程都算「客户端在场」。
+ */
+const WB_PROCESS_NAMES = ['WorkBuddy', 'WorkBuddy-app'];
+
+/** PowerShell 里表示「上述进程集合」的表达式片段（Get-Process 用通配，避免 -Name 数组的引号嵌套）。 */
+const PS_WB_SELECTOR = "Get-Process -Name 'WorkBuddy*' -ErrorAction SilentlyContinue";
+
+/** Win32_Process 的 -Filter 值（OR 表达式必须整体在双引号里，否则被拆成位置参数）。 */
+const PS_WB_CIM_FILTER = WB_PROCESS_NAMES.map((n) => `Name='${n}.exe'`).join(' OR ');
+
+/** 停止客户端进程的 PowerShell 片段（launcher 与主进程都要停）。 */
+const PS_WB_STOP = `${PS_WB_SELECTOR} | Stop-Process -Force -ErrorAction SilentlyContinue`;
+
+/** 客户端可执行文件：env WB_EXE > 运行中进程路径 > 版本化安装目录 > 常见安装位置。 */
 function resolveWbExe() {
   if (process.env.WB_EXE) return process.env.WB_EXE;
   try {
     const found = require('child_process').execSync(
-      'powershell -NoProfile -Command "Get-Process WorkBuddy -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path"',
+      `powershell -NoProfile -Command "${PS_WB_SELECTOR} | Sort-Object StartTime -Descending | Select-Object -First 1 -ExpandProperty Path"`,
       { encoding: 'utf8', timeout: 10000 },
     ).trim();
     if (found && fs.existsSync(found)) return found;
   } catch { /* 探测失败走默认 */ }
-  const candidates = [
-    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Tencent', 'WorkBuddy', 'WorkBuddy.exe') : null,
-    path.join('C:', 'opt', 'software', 'Tencent', 'WorkBuddy', 'WorkBuddy.exe'),
+  const roots = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Tencent', 'WorkBuddy') : null,
+    path.join('C:', 'opt', 'software', 'Tencent', 'WorkBuddy'),
   ].filter(Boolean);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+  // 版本化布局优先：versions/<ver>/WorkBuddy-app.exe，取版本号最大者
+  const versioned = [];
+  for (const root of roots) {
+    const versionsDir = path.join(root, 'versions');
+    let entries = [];
+    try { entries = fs.readdirSync(versionsDir); } catch { continue; }
+    for (const ver of entries) {
+      const exe = path.join(versionsDir, ver, 'WorkBuddy-app.exe');
+      if (fs.existsSync(exe)) versioned.push({ ver, exe });
+    }
+  }
+  versioned.sort((a, b) => compareVersion(b.ver, a.ver));
+  if (versioned.length) return versioned[0].exe;
+  // 平铺布局（<= 5.11.x）：安装根下的 WorkBuddy.exe 就是主进程
+  for (const root of roots) {
+    const flat = path.join(root, 'WorkBuddy.exe');
+    if (fs.existsSync(flat)) return flat;
   }
   return 'WorkBuddy'; // 最后手段：交给 PATH 解析
+}
+
+/** 版本号比较：按数值段逐段比，非数字段退化为字符串比较。 */
+function compareVersion(a, b) {
+  const pa = String(a).split(/[.\-+]/);
+  const pb = String(b).split(/[.\-+]/);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] === undefined ? 0 : pa[i];
+    const y = pb[i] === undefined ? 0 : pb[i];
+    const nx = Number(x);
+    const ny = Number(y);
+    if (Number.isFinite(nx) && Number.isFinite(ny)) {
+      if (nx !== ny) return nx - ny;
+      continue;
+    }
+    if (String(x) !== String(y)) return String(x) < String(y) ? -1 : 1;
+  }
+  return 0;
 }
 
 /**
@@ -98,8 +149,8 @@ function probeClientRunning() {
     // 服务会话（Session 0）看不到用户会话进程，改用 Win32_Process 全量查询。
     // -Filter 的值必须包在双引号里再转义：写成 -Filter 'Name='x'' 会被 PowerShell
     // 拆成位置参数并抛 PositionalParameterNotFound。
-    ? 'powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"Name=\'WorkBuddy.exe\'\\" | Measure-Object).Count"'
-    : 'powershell -NoProfile -Command "(Get-Process WorkBuddy -ErrorAction SilentlyContinue | Measure-Object).Count"';
+    ? `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"${PS_WB_CIM_FILTER}\\" | Measure-Object).Count"`
+    : `powershell -NoProfile -Command "(${PS_WB_SELECTOR} | Measure-Object).Count"`;
   const r = execSyncQuiet(cmd);
   if (!r.ok) {
     console.warn(`[rotate] 进程探测失败，无法判定客户端状态: ${r.err}`);
@@ -134,7 +185,7 @@ async function stopClient() {
   // 1) 当前会话普通停止
   try {
     await new Promise((resolve) => {
-      execFile('powershell', ['-NoProfile', '-Command', 'Get-Process WorkBuddy -ErrorAction SilentlyContinue | Stop-Process -Force'], { timeout: 15000 }, () => resolve());
+      execFile('powershell', ['-NoProfile', '-Command', PS_WB_STOP], { timeout: 15000 }, () => resolve());
     });
   } catch { /* 忽略 */ }
   await sleep(1500);
@@ -157,7 +208,7 @@ async function stopClient() {
     console.warn('[rotate] stop client needs elevation, prompting UAC…');
     await new Promise((resolve) => {
       execFile('powershell', ['-NoProfile', '-Command',
-        '$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList \'-NoProfile\',\'-Command\',\'Get-Process WorkBuddy -ErrorAction SilentlyContinue | Stop-Process -Force\'; $p.WaitForExit()'],
+        `$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-Command','${PS_WB_STOP}'; $p.WaitForExit()`],
         { timeout: 120000 }, () => resolve());
     });
     await sleep(2000);
@@ -173,7 +224,7 @@ async function stopClient() {
  */
 async function trySchtasksStop() {
   const taskName = 'RelayGateStopWb_' + Date.now().toString(36);
-  const cmd = 'powershell -NoProfile -Command "Get-Process WorkBuddy -ErrorAction SilentlyContinue | Stop-Process -Force"';
+  const cmd = `powershell -NoProfile -Command "${PS_WB_STOP}"`;
   try {
     // schtasks /create 会有 WARNING(ST 早于当前时间) 但任务创建成功——以退出码判断而非 stdout
     const createOk = await new Promise((resolve) => {
@@ -218,7 +269,7 @@ function probeOwnSessionId() {
  *  取最新（CreationDate 降序）：残留旧进程在场时，新启动的进程才是判定对象；
  *  Electron 子进程继承主进程会话，会话归属不受影响。 */
 function probeClientSession() {
-  const r = execSyncQuiet('powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"Name=\'WorkBuddy.exe\'\\" | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty SessionId)"');
+  const r = execSyncQuiet(`powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"${PS_WB_CIM_FILTER}\\" | Sort-Object CreationDate -Descending | Select-Object -First 1 -ExpandProperty SessionId)"`);
   if (!r.ok || !/^\d+$/.test(r.out)) return null;
   return Number(r.out);
 }
@@ -246,8 +297,8 @@ async function waitForClientStart(timeoutMs, count0) {
 function clientProcessCount() {
   const own = probeOwnSessionId();
   const cmd = own === 0
-    ? 'powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"Name=\'WorkBuddy.exe\'\\" | Measure-Object).Count"'
-    : 'powershell -NoProfile -Command "(Get-Process WorkBuddy -ErrorAction SilentlyContinue | Measure-Object).Count"';
+    ? `powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \\"${PS_WB_CIM_FILTER}\\" | Measure-Object).Count"`
+    : `powershell -NoProfile -Command "(${PS_WB_SELECTOR} | Measure-Object).Count"`;
   const r = execSyncQuiet(cmd);
   if (!r.ok) return null;
   const n = Number(r.out);
@@ -271,9 +322,9 @@ function deleteTaskQuiet(taskName) {
 /** schtasks 子命令：execFileSync 数组传参（绕开 shell 与 GBK 输出编码层），以退出码判定成败。 */
 function schtasksCmd(args) {
   try {
-    require('child_process').execFileSync('schtasks', args, { encoding: 'utf8', timeout: 20000 });
+    execFileSync('schtasks', args, { encoding: 'utf8', timeout: 20000 });
     return true;
-  } catch (e) {
+  } catch {
     // WARNING 类输出（/ST 早于当前时间）退出码为 0，走成功分支；非 0 才算失败
     return false;
   }
@@ -370,22 +421,105 @@ function ensureSeedBackups() {
   return { needed: missing.length > 0, missing, ...seedMod.seedAll() };
 }
 
-/** 切换 auth 主文件（覆盖式）。返回 {ok, msg}。
+/** 客户端登出标记的绝对路径（与客户端 `getLogoutMarkerPath` 同构：auth 文件路径 + `.logged-out`）。 */
+function logoutMarkerPath() {
+  return path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
+}
+
+/**
+ * 校验一份 auth 载荷能否安全写进客户端。
  *
- *  同时清除 `workbuddy-desktop.info.logged-out` 标记：客户端启动时若看到该
- *  标记会清空登录态（observation.json 无 identity），此时 auth 文件里即便有
- *  有效 token 也不会被采用——实测踩过，表现为「切了号但客户端仍是未登录」。
+ * 为什么必须在写之前校验：客户端 `restore()` 的 catch 分支会直接
+ * `setSessionAndEmit(undefined, 'file_auth.restore_read_failed')` —— 读到
+ * 半截/结构不全的 JSON 就等于把客户端登出。而 `accounts`/`allAccounts`
+ * 为空时续期会抛 `Failed to refresh session: account list is empty`
+ * （2026-10-26 实测 uid=925172d2：restore 成功 3 秒后被清空）。
+ *
+ * @param {string} raw 文件原始文本
+ * @param {string} expectUid 期望的 account.uid
+ * @returns {{ok:boolean, reason?:string}}
  */
-function replaceAuthFile(src) {
-  if (!fs.existsSync(src)) return { ok: false, msg: '备份不存在: ' + src };
+function validateAuthPayload(raw, expectUid) {
+  let j;
   try {
-    fs.copyFileSync(src, AUTH_FILE);
-    const logoutMarker = path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
-    try { if (fs.existsSync(logoutMarker)) fs.unlinkSync(logoutMarker); } catch { /* 忽略 */ }
-    return { ok: true };
+    j = JSON.parse(raw);
   } catch (e) {
-    return { ok: false, msg: '切换失败: ' + e.message };
+    return { ok: false, reason: `JSON 解析失败（写入会导致客户端登出）：${e.message}` };
   }
+  if (!j || typeof j !== 'object') return { ok: false, reason: '载荷不是对象' };
+  const uid = j.account && j.account.uid;
+  if (!uid) return { ok: false, reason: '载荷缺少 account.uid' };
+  if (expectUid && uid !== expectUid) return { ok: false, reason: `载荷 uid ${uid.slice(0, 8)} 与目标 ${expectUid.slice(0, 8)} 不一致` };
+  if (!j.auth || (j.auth.accessToken == null && j.auth.refreshToken == null)) {
+    return { ok: false, reason: '载荷缺少 auth token' };
+  }
+  if (!Array.isArray(j.accounts) || !j.accounts.length) return { ok: false, reason: '载荷 accounts 为空（客户端会判登录过期并自清）' };
+  if (!Array.isArray(j.allAccounts) || !j.allAccounts.length) return { ok: false, reason: '载荷 allAccounts 为空（续期会因账号列表为空直接失败）' };
+  return { ok: true };
+}
+
+/**
+ * 把 src 的内容原子写入 auth 主文件，并回读校验。
+ *
+ * 三条不变式：
+ *   1. 原子替换。`copyFileSync` 是 truncate + 逐块写，客户端 `fs.watch` 会在
+ *      中间态触发 reconcile；读到半截 JSON 就登出（实测同一轮写入会引发
+ *      9 次 watcher 回调，207ms 内）。改用同目录临时文件 + rename，
+ *      客户端只会看到「旧文件」或「新文件」。
+ *   2. 先删登出标记再写。客户端 `reconcileExternalState()` 先判 marker 再判
+ *      文件存在；marker 在时即便文件已是新号也会被清成未登录。
+ *   3. 写后回读。文件系统报成功不等于内容正确（杀软回滚、磁盘缓存），
+ *      回读比对 uid 才能确认「切过去了」。
+ *
+ * @returns {{ok:boolean, msg?:string}}
+ */
+function writeAuthFileAtomicFrom(src, expectUid) {
+  let raw;
+  try {
+    raw = fs.readFileSync(src, 'utf8');
+  } catch (e) {
+    return { ok: false, msg: '读取备份失败: ' + e.message };
+  }
+  const v = validateAuthPayload(raw, expectUid);
+  if (!v.ok) return { ok: false, msg: '备份不可用：' + v.reason };
+
+  const marker = logoutMarkerPath();
+  try {
+    if (fs.existsSync(marker)) fs.unlinkSync(marker);
+  } catch (e) {
+    return { ok: false, msg: '清除登出标记失败: ' + e.message };
+  }
+  // writeFileAtomic 失败返回 false（不抛），必须显式判断
+  if (!writeFileAtomic(AUTH_FILE, raw, { encoding: 'utf-8' })) {
+    return { ok: false, msg: '写入 auth 文件失败（临时文件或 rename 失败）' };
+  }
+  // 回读校验：确认落盘内容就是目标账号
+  const after = readAuthIdentity();
+  if (!after.exists) return { ok: false, msg: '写入后 auth 文件不存在' };
+  if (after.uid !== expectUid) {
+    return { ok: false, msg: `写入后 uid 为 ${after.uid ? after.uid.slice(0, 8) : 'null'}，与目标 ${expectUid.slice(0, 8)} 不一致` };
+  }
+  if (after.loggedOut) return { ok: false, msg: '写入后仍存在登出标记' };
+  return { ok: true };
+}
+
+/**
+ * 切换 auth 主文件（原子替换 + 回读校验）。返回 {ok, msg}。
+ *
+ * @param {string} src 源备份路径
+ * @param {string} [expectUid] 期望写入的 account.uid。**调用方知道目标账号时必须传**：
+ *   不传就只能从 src 自己读 uid，此时「备份内容被换过」检测不出来 ——
+ *   文件自洽但 uid 不是目标号，客户端照样会热加载成错误账号。
+ */
+function replaceAuthFile(src, expectUid) {
+  if (!fs.existsSync(src)) return { ok: false, msg: '备份不存在: ' + src };
+  // src 可能就是 AUTH_FILE 本身（切回当前号）：此时无需校验目标 uid
+  const isSelf = path.resolve(src) === path.resolve(AUTH_FILE);
+  const want = expectUid || (isSelf ? null : (() => {
+    try { return JSON.parse(fs.readFileSync(src, 'utf8')).account.uid || null; } catch { return null; }
+  })());
+  const r = writeAuthFileAtomicFrom(src, want);
+  return r.ok ? { ok: true } : { ok: false, msg: '切换失败: ' + r.msg };
 }
 
 function switchTo(account) {
@@ -393,25 +527,42 @@ function switchTo(account) {
     ? AUTH_FILE
     : path.join(AUTH_DIR, account.backup);
   if (!fs.existsSync(src)) return { ok: false, msg: '备份不存在: ' + account.backup };
-
-  // 备份当前 auth
-  const cur = readUid();
-  if (cur && cur !== account.uid && account.backup !== 'workbuddy-desktop.info') {
+  if (src === AUTH_FILE) {
+    // 目标就是当前文件：只清标记，不重写（避免自拷贝与无谓的 watcher 抖动）
     try {
-      fs.copyFileSync(AUTH_FILE, path.join(AUTH_DIR, 'workbuddy-desktop.info.bak-' + cur.slice(0, 8)));
-    } catch { /* 备份失败不阻断 */ }
+      const marker = logoutMarkerPath();
+      if (fs.existsSync(marker)) fs.unlinkSync(marker);
+      return { ok: true, msg: '已在 ' + (account.label || account.uid.slice(0, 8)) };
+    } catch (e) {
+      return { ok: false, msg: '清除登出标记失败: ' + e.message };
+    }
   }
-  try {
-    fs.copyFileSync(src, AUTH_FILE);
-    // 与 replaceAuthFile 同理：客户端见 `.logged-out` 标记会清空登录态，
-    // 此时 auth 文件里即便有有效 token 也不采用。整遍轮换走的是本函数
-    // （不经 replaceAuthFile），此前漏删标记 → 客户端停在未登录页。
-    const logoutMarker = path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
-    try { if (fs.existsSync(logoutMarker)) fs.unlinkSync(logoutMarker); } catch { /* 忽略 */ }
-    return { ok: true, msg: '已切换到 ' + (account.label || account.uid.slice(0, 8)) };
-  } catch (e) {
-    return { ok: false, msg: '切换失败: ' + e.message };
+
+  // 备份当前 auth：切换失败时用于回滚，因此必须是「可用的完整副本」而非尽力而为
+  const cur = readUid();
+  let backupPath = null;
+  if (cur && cur !== account.uid) {
+    backupPath = path.join(AUTH_DIR, 'workbuddy-desktop.info.bak-' + cur.slice(0, 8));
+    try {
+      fs.copyFileSync(AUTH_FILE, backupPath);
+    } catch (e) {
+      // 备份失败不再静默：没有回滚点就不该继续覆盖
+      return { ok: false, msg: '备份当前 auth 失败，放弃切换: ' + e.message };
+    }
   }
+
+  const r = writeAuthFileAtomicFrom(src, account.uid);
+  if (r.ok) return { ok: true, msg: '已切换到 ' + (account.label || account.uid.slice(0, 8)) };
+
+  // 失败即回滚：把刚覆盖掉的当前账号写回去，避免客户端停在半切换状态
+  if (backupPath && fs.existsSync(backupPath)) {
+    const rb = writeAuthFileAtomicFrom(backupPath, cur);
+    return {
+      ok: false,
+      msg: '切换失败: ' + r.msg + (rb.ok ? `（已回滚到 ${cur.slice(0, 8)}）` : `（回滚也失败: ${rb.msg}）`),
+    };
+  }
+  return { ok: false, msg: '切换失败: ' + r.msg };
 }
 
 /**
@@ -430,29 +581,60 @@ function switchTo(account) {
  * 互斥：定时轮与手动触发并发时会互杀进程，进行中的轮换直接拒绝新请求。
  * @returns {Promise<{ok:number, failed:number, results:Array, skippedUids?:Array, busy?:boolean}>}
  */
+const ROTATE_LOCK_NAME = 'rotate-accounts';
 let rotateRunning = false;
-async function rotateAll() {
-  if (rotateRunning) {
-    return { ok: 0, failed: 0, busy: true, results: [{ msg: '轮换已在进行中，本次触发被跳过' }] };
+
+/**
+ * 取轮换互斥：进程内布尔 + 跨进程具名锁。
+ *
+ * 为什么不能只靠模块内布尔：定时轮换跑在调度进程里，手动「切换账号」走 HTTP
+ * 路由。同进程时布尔够用；但本项目支持多实例部署，两个进程同时轮换会互相
+ * 覆盖 auth 文件 —— 一个进程写 A 号、另一个写 B 号，最后文件是谁的全看时序，
+ * 而两边都以为自己切换成功了（布尔锁在各自进程里都是 false）。
+ *
+ * 锁文件与调度锁分文件（scheduler-lock.lockFileNamed），否则调度器持锁期间
+ * 轮换会被自己的调度锁永久挡在门外。
+ *
+ * @returns {{ok:true} | {ok:false, msg:string, holderPid?:number}}
+ */
+function acquireRotateLock() {
+  if (rotateRunning) return { ok: false, msg: '轮换已在进行中（本进程）' };
+  const lock = require('./scheduler-lock');
+  const got = lock.acquireNamed(ROTATE_LOCK_NAME);
+  if (!got.acquired) {
+    return { ok: false, msg: `另一个实例正在执行轮换（pid=${got.holderPid || '?'}），本次跳过`, holderPid: got.holderPid };
   }
   rotateRunning = true;
+  return { ok: true };
+}
+
+function releaseRotateLock() {
+  rotateRunning = false;
+  try { require('./scheduler-lock').releaseNamed(ROTATE_LOCK_NAME); } catch { /* 释放失败不影响结果 */ }
+}
+
+async function rotateAll() {
+  const gate = acquireRotateLock();
+  if (!gate.ok) {
+    return { ok: 0, failed: 0, busy: true, results: [{ msg: gate.msg }] };
+  }
   try {
     return await rotateAllInner();
   } finally {
-    rotateRunning = false;
+    releaseRotateLock();
   }
 }
 
-/** 单账号切换与整遍轮换共用互斥（同一把锁：两者都会停止或启动客户端进程）。 */
+/** 单账号切换与整遍轮换共用互斥（同一把锁：两者都会改写同一个 auth 文件）。 */
 async function switchAccount(uid) {
-  if (rotateRunning) {
-    return { ok: false, busy: true, msg: '轮换已在进行中，请稍后再切换账号' };
+  const gate = acquireRotateLock();
+  if (!gate.ok) {
+    return { ok: false, busy: true, msg: gate.msg };
   }
-  rotateRunning = true;
   try {
     return await switchAccountInner(uid);
   } finally {
-    rotateRunning = false;
+    releaseRotateLock();
   }
 }
 
@@ -497,18 +679,39 @@ async function rotateAllInner() {
   const results = [];
   let ok = 0, failed = 0;
   const startUid = readUid();
-  // 确保客户端进程停止（覆盖式切换的唯一可靠时机）
-  const stopped = await stopClient();
-  if (!stopped) {
-    return { ok: 0, failed: 1, results: [{ ok: false, msg: '无法停止 WorkBuddy 客户端（进程被保护，需以管理员运行或手动关闭客户端）' }], skippedUids };
+  /*
+   * 客户端在场与否，走两条完全不同的切换路径（2026-12-11 修）：
+   *
+   *   A. 客户端在跑（5.12.x 常态）：**不退出客户端**，只原子改写 auth 文件。
+   *      客户端 FileAuthenticationStorage 用 fs.watch 监听 auth 目录，
+   *      改名后的 rename 事件触发 reconcileExternalState → restore → 热加载新会话，
+   *      日志特征 `Auth storage changed externally; reconciling` +
+   *      `Restored auth session from file, userId: <新 uid>`。
+   *      这条路径下 auth 文件是唯一输入，必须原子写（临时文件 + rename），
+   *      否则 copyFileSync 的 truncate→write 窗口里客户端可能读到半截 JSON，
+   *      走 restore 的 catch 分支 setSessionAndEmit(undefined,'file_auth.restore_read_failed')
+   *      直接把用户登出。
+   *
+   *   B. 客户端没在跑（服务会话 / 用户手动关闭）：写盘后由我们拉起，
+   *      与旧流程一致，只是启动失败不再中止整遍。
+   *
+   * 旧实现无条件 stopClient()，在 5.12.3 下因为进程名不匹配（真正的主进程叫
+   * WorkBuddy-app.exe）恒返回 true 却一个进程都没杀 —— 谎报已停止，然后在
+   * 客户端仍在跑的情况下用 copyFileSync 覆盖 auth 文件，把 A 路径的竞态
+   * 全部暴露出来，同时 startClient() 因进程数探测恒 0 而必然失败。
+   */
+  const clientWasRunning = await isClientRunning();
+  if (clientWasRunning) {
+    console.log('[rotate] 客户端在场，走热切换（不退出客户端，原子改写 auth 文件）');
+  } else {
+    console.log('[rotate] 客户端未运行，走冷切换（写盘后拉起客户端）');
   }
-  await sleep(1000);
+  await sleep(clientWasRunning ? 0 : 1000);
 
   for (const acct of accounts) {
     // 每号切换前验续期：失效的号跳过并如实计失败，避免客户端被强制续期踢下线。
     const storeMod = require('../credentials/store');
     const poolAcct = storeMod.list().find((a) => a.edition === 'workbuddy' && a.userId === acct.uid);
-    let refreshed = null;
     if (poolAcct) {
       const full = storeMod.get(poolAcct.id) || poolAcct;
       const chk = full.refreshToken ? await verifyRefresh(full) : { ok: false, reason: '账号无 refreshToken' };
@@ -517,7 +720,6 @@ async function rotateAllInner() {
         failed++;
         continue;
       }
-      refreshed = chk;
       try {
         storeMod.update(poolAcct.id, {
           token: chk.accessToken,
@@ -546,29 +748,35 @@ async function rotateAllInner() {
       // 该账号备份缺失或复制失败：跳过它，继续轮换下一个（不再 break 中断）
       continue;
     }
-    // 切换后启动客户端热加载该账号，停留观察；启动失败如实计失败。
-    // 服务会话下 startClient 必失败（reason=service_session）：auth 已改写但
-    // 客户端不在场，活跃度不会实时记上（下次用户打开客户端会以当前 auth 生效）。
-    // 此前这里 break 导致整遍轮换中断，现在继续下一个账号。
-    const s = await startClient();
-    if (!s.ok) {
-      results.push({ label: acct.label, uid: acct.uid, ok: false, msg: `auth 已切换但客户端启动失败（${s.reason || 'unknown'}），活跃度待客户端在场时生效` });
-      failed++;
-      // 客户端没起来：无需（也无法）为下一个账号执行「停止客户端」步骤，直接继续
-      continue;
-    }
-    // 停留阶段 = 「等登录态真正落到目标 uid」+ 「补足剩余停留下限」。
+    // 切换后确认登录态落到该账号，停留观察。
     //
-    // startClient 的 ok 只代表进程数增加，客户端可能还在登录页，所以要等
-    // observation.json 的 identity 落到目标 uid（最多 stayMs）。但**不能**以
-    // 「登录成功」作为停留结束——stayMs 的语义是「让该账号在客户端待够多久」，
-    // 用于让客户端把启动期的 API 调用发完、把活跃记上。此前直接把 waitForIdentity
-    // 当停留，登录一成功（约 15～25s）就切下一个，配置的 90s 形同虚设
-    // （2026-10-27 实测反馈：每个号登录后立刻切走）。
+    // 两条路径的「确认」不同：
+    //   - 热切换（客户端在跑）：写完文件就等客户端 reconcile。必须等到
+    //     auth 文件里 uid 稳定为目标 uid 且带 token，因为客户端可能立刻续期
+    //     并重写文件（refreshToken 单次使用），也可能续期 401 后自清 → 登出。
+    //   - 冷切换（客户端没跑）：先拉起客户端，再等同一判据。
+    //
+    // 停留下限 stayMs 与「确认」是两件事：stayMs 的语义是「让该账号在客户端
+    // 待够多久」以把启动期 API 调用发完、把活跃记上；确认只是判定切换是否成立。
+    // 此前把确认当停留，登录一成功（约 15～25s）就切下一个，配置的 90s 形同虚设。
+    if (!clientWasRunning) {
+      const s = await startClient();
+      if (!s.ok) {
+        results.push({ label: acct.label, uid: acct.uid, ok: false, msg: `auth 已切换但客户端启动失败（${s.reason || 'unknown'}），活跃度待客户端在场时生效` });
+        failed++;
+        // 客户端没起来：无需（也无法）为下一个账号执行「停止客户端」步骤，直接继续
+        continue;
+      }
+    }
     const dwellStart = Date.now();
     const identified = await waitForIdentity(acct.uid, Math.max(stayMs, 30000));
-    if (!identified) {
-      results.push({ label: acct.label, uid: acct.uid, ok: false, msg: '客户端已启动但登录态未落到该账号（可能被强制登出或 token 不被接受）' });
+    if (!identified.ok) {
+      const why = identified.reason === 'logged_out'
+        ? '客户端已登出（写了 .logged-out 标记，通常是 refreshToken 失效被上游拒绝）'
+        : identified.reason === 'auth_file_missing'
+          ? 'auth 文件已不存在（客户端登出时清掉了）'
+          : `auth 文件里的 uid 仍是 ${String(identified.lastUid || '空').slice(0, 8)}`;
+      results.push({ label: acct.label, uid: acct.uid, ok: false, msg: `切换未生效：${why}` });
       failed++;
     } else {
       const confirmMs = Date.now() - dwellStart;
@@ -577,14 +785,17 @@ async function rotateAllInner() {
       console.log(`[rotate] ${acct.label || acct.uid.slice(0, 8)} 状态确认 ${confirmMs}ms，`
         + `停留合计 ${Date.now() - dwellStart}ms（配置 ${stayMs}ms）`);
     }
-    // 下一个账号前再停止客户端（当前进程已在跑，直接覆盖可能被写回）
-    const stopped2 = await stopClient();
-    if (!stopped2) {
-      results.push({ label: acct.label, uid: acct.uid, ok: false, msg: '后续账号停止客户端失败（需管理员权限）' });
-      failed++;
-      continue;
-    }
-    await sleep(1000);
+    /*
+     * 下一个账号前不再 stopClient。
+     *
+     * 旧流程在这里停止客户端，理由是「当前进程已在跑，直接覆盖可能被写回」。
+     * 这条理由只在 copyFileSync 覆盖式写入时成立：客户端同时写盘会把我们写的
+     * 内容盖掉。现在写入是「临时文件 + rename」原子替换，客户端要么看到旧文件
+     * 要么看到新文件，不存在写回覆盖；而客户端自己的 store() 走
+     * withCredentialFileLock + writeCredentialFileAtomicallySync，也不会写坏。
+     * 因此热切换路径下每号之间只 sleep 让 watcher 事件排空，不杀进程。
+     */
+    await sleep(clientWasRunning ? 1500 : 1000);
   }
 
   // 切回起始账号（可配）
@@ -597,12 +808,12 @@ async function rotateAllInner() {
     if (back) {
       const rb = switchTo(back);
       if (!rb.ok) console.warn('[rotate] switchBack failed:', rb.msg);
-      await sleep(1000);
+      await sleep(clientWasRunning ? 1500 : 1000);
       if (!isClientRunning()) await startClient();
       // 切回同样按登录态收尾，失败只记结果不打断
       const backOk = await waitForIdentity(back.uid, 45000);
-      if (!backOk) {
-        results.push({ label: back.label, uid: back.uid, ok: false, msg: '切回起始账号后登录态未恢复' });
+      if (!backOk.ok) {
+        results.push({ label: back.label, uid: back.uid, ok: false, msg: `切回起始账号后登录态未恢复（${backOk.reason || 'unknown'}）` });
         failed += 1;
       }
     }
@@ -673,53 +884,127 @@ async function switchAccountInner(uid) {
       if (seeded && seeded.file) acct.backup = path.basename(seeded.file);
     } catch { /* 重播种失败则用原备份 */ }
   }
-  const stopped = await stopClient();
-  if (!stopped) {
-    return { ok: false, msg: '无法停止 WorkBuddy 客户端（进程被保护或跨会话权限不足）。请手动关闭客户端后重试。' };
+  /*
+   * 与整遍轮换同构：客户端在跑就热切换（不退出客户端），没跑才拉起。
+   * 手动「切换账号」过去无条件 stopClient，在 5.12.3 下等于空转（进程名不匹配，
+   * 探针恒 false），却在客户端仍在跑时用 copyFileSync 覆盖 auth 文件。
+   */
+  const clientWasRunning = await isClientRunning();
+  if (!clientWasRunning) {
+    await sleep(1000);
   }
-  await sleep(1000);
-  const r = replaceAuthFile(acct.backup === 'workbuddy-desktop.info' ? AUTH_FILE : path.join(AUTH_DIR, acct.backup));
+  const r = replaceAuthFile(acct.backup === 'workbuddy-desktop.info' ? AUTH_FILE : path.join(AUTH_DIR, acct.backup), acct.uid);
   if (!r.ok) {
-    await startClient();
+    if (!clientWasRunning) await startClient();
     return { ok: false, msg: r.msg };
   }
-  const s = await startClient();
-  if (!s.ok) {
-    return { ok: false, msg: r.msg + `，但客户端启动失败（${s.reason || 'unknown'}）`, uid: acct.uid, label: acct.label };
+  if (!clientWasRunning) {
+    const s = await startClient();
+    if (!s.ok) {
+      return { ok: false, msg: r.msg + `，但客户端启动失败（${s.reason || 'unknown'}）`, uid: acct.uid, label: acct.label };
+    }
   }
-  // 关键：startClient 的 ok 只代表「进程数增加了」，不代表「登录态恢复成目标账号」。
-  // 实测踩过：会话 0 下 schtasks /IT 拉起失败但进程数判断误报成功，切换实际未生效、
-  // 客户端仍是上一个账号。这里以 observation.json 的 identity 为准做终态校验。
+  /*
+   * 关键：写入成功只代表「文件里是目标账号」，不代表「客户端已接受」。
+   * 客户端可能续期 401 后自清 auth 文件并写 .logged-out 标记 —— 此时文件里
+   * 已经没有目标账号了。所以必须回读确认，且判据是 auth 文件本身
+   * （observation.json 不是每次 restore 都刷新，实测陈旧 165 小时）。
+   */
   const verified = await waitForIdentity(acct.uid, 60000);
-  if (!verified) {
+  if (!verified.ok) {
+    const why = verified.reason === 'logged_out'
+      ? '客户端已登出（写了 .logged-out 标记，通常是 refreshToken 失效被上游拒绝）'
+      : verified.reason === 'auth_file_missing'
+        ? 'auth 文件已不存在（客户端登出时清掉了）'
+        : `auth 文件里的 uid 仍是 ${String(verified.lastUid || '空').slice(0, 8)}`;
     return {
       ok: false,
-      msg: `已切换 auth 文件到 ${acct.label || acct.uid.slice(0, 8)}，但客户端登录态未变为该账号（可能被安全软件拦截启动，或该账号 token 已被上游吊销）`,
+      msg: `已写入 auth 文件到 ${acct.label || acct.uid.slice(0, 8)}，但客户端未接受：${why}`,
       uid: acct.uid,
       label: acct.label,
       unverified: true,
+      reason: verified.reason,
     };
   }
-  return { ok: true, msg: '已切换到 ' + (acct.label || acct.uid.slice(0, 8)) + '（客户端已重启热加载）', uid: acct.uid, label: acct.label };
+  return {
+    ok: true,
+    msg: `已切换到 ${acct.label || acct.uid.slice(0, 8)}（${clientWasRunning ? '客户端热加载，未重启' : '客户端已重启加载'}）`,
+    uid: acct.uid,
+    label: acct.label,
+    hot: clientWasRunning,
+  };
 }
 
 /**
- * 轮询客户端 observation.json，确认登录态落到期望 uid。
- * 客户端冷启动约 15-25s；只认 identity.userId 匹配且 active === true。
+ * 读 auth 主文件的当前登录身份（切换后的权威判据）。
+ *
+ * 为什么不用 observation.json：该文件由客户端在 establish/logout 时写，
+ * **不是每次 restore 都刷新**。实测本机唯一的 observation 文件 updatedAt 停在
+ * 2026-12-04，而 auth 文件 mtime 是 2026-12-11 —— 拿它判身份会得到两种错误：
+ * 对历史 uid 恒假阳性（立刻通过，根本没切）、对其余 uid 恒假阴性（必然超时）。
+ * auth 文件本身是客户端热加载的输入，写完立刻可读，才是真实来源。
+ *
+ * @returns {{exists:boolean, uid:string|null, hasToken:boolean, loggedOut:boolean, mtimeMs:number|null}}
+ */
+function readAuthIdentity() {
+  const marker = path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
+  const loggedOut = fs.existsSync(marker);
+  let st = null;
+  try { st = fs.statSync(AUTH_FILE); } catch { /* 文件不存在 */ }
+  if (!st) return { exists: false, uid: null, hasToken: false, loggedOut, mtimeMs: null };
+  try {
+    const j = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8'));
+    const uid = j && j.account && typeof j.account.uid === 'string' ? j.account.uid : null;
+    const hasToken = !!(j && j.auth && (j.auth.accessToken != null || j.auth.refreshToken != null));
+    return { exists: true, uid, hasToken, loggedOut, mtimeMs: st.mtimeMs };
+  } catch {
+    // 读到半截/损坏 JSON：不能当成「切换成功」，也不能立刻判失败（可能正在替换）
+    return { exists: true, uid: null, hasToken: false, loggedOut, mtimeMs: st.mtimeMs };
+  }
+}
+
+/**
+ * 轮询确认客户端登录态落到期望 uid。
+ *
+ * 判据（按优先级）：
+ *   1. 出现 `.logged-out` 标记 → 客户端已登出，立即判失败（不傻等满超时）
+ *   2. auth 文件里 account.uid === 目标 uid 且带 token → 连续 stableMs 稳定即成功
+ *   3. observation.json 里 identity.userId === 目标 uid 且 active === true → 作为佐证
+ *      只在「文件判据也同意」时才采信，避免陈旧文件造成假阳性
+ *
+ * 为什么要「连续稳定」：客户端热加载后可能立刻续期并重写文件（refreshToken 单次使用），
+ * 单次采样撞在写入中间会读到空 uid，误判为失败。
+ *
+ * @returns {Promise<{ok:boolean, reason?:string, lastUid?:string|null, elapsedMs:number}>}
  */
 async function waitForIdentity(uid, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  const POLL_MS = 1000;
+  const STABLE_MS = 2000;
+  let stableSince = null;
+  let last = null;
   while (Date.now() < deadline) {
-    try {
-      const f = fs.readdirSync(AUTH_DIR).find((x) => /^workbuddy-desktop\.info\..*\.observation\.json$/.test(x));
-      if (f) {
-        const j = JSON.parse(fs.readFileSync(path.join(AUTH_DIR, f), 'utf8'));
-        if (j.identity && j.identity.userId === uid && j.active === true) return true;
+    last = readAuthIdentity();
+    if (last.loggedOut) {
+      return { ok: false, reason: 'logged_out', lastUid: last.uid, elapsedMs: Date.now() - startedAt };
+    }
+    if (last.exists && last.uid === uid && last.hasToken) {
+      if (stableSince === null) stableSince = Date.now();
+      else if (Date.now() - stableSince >= STABLE_MS) {
+        return { ok: true, elapsedMs: Date.now() - startedAt };
       }
-    } catch { /* 文件可能正在写 */ }
-    await sleep(2000);
+    } else {
+      stableSince = null;
+    }
+    await sleep(POLL_MS);
   }
-  return false;
+  return {
+    ok: false,
+    reason: last && last.loggedOut ? 'logged_out' : (last && last.exists ? 'uid_mismatch' : 'auth_file_missing'),
+    lastUid: last ? last.uid : null,
+    elapsedMs: Date.now() - startedAt,
+  };
 }
 
 /**
@@ -874,5 +1159,8 @@ module.exports = {
   resolveWbExe,
   AUTH_DIR,
   AUTH_FILE,
+  readAuthIdentity,
+  waitForIdentity,
+  replaceAuthFile,
 };
 

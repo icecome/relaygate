@@ -3325,9 +3325,22 @@ t('轮换循环不因单账号 startClient 失败而中止整遍', () => {
   assert.ok(!/\bbreak\b/.test(body),
     '轮换主循环内不得 break：单账号失败必须 continue，否则整遍断链');
   assert.ok(/continue;/.test(body), '失败分支应 continue 到下一个账号');
-  // 前置的「无法停止客户端」仍允许整遍早退（一个号都没切换，无从继续）
-  assert.ok(/if \(!stopped\) \{[\s\S]{0,200}?return \{ ok: 0, failed: 1/.test(src),
-    'stopClient 前置失败应整遍早退（此时尚未切换任何账号）');
+});
+
+t('轮换按客户端在场与否分流，不再无条件先杀客户端（2026-12-11 热切换）', () => {
+  // 旧实现无条件 `await stopClient()` 后整遍早退，理由是「覆盖式切换的唯一可靠时机」。
+  // 5.12.x 客户端自带 fs.watch 热加载，正确做法是：客户端在跑就只原子改写 auth 文件，
+  // 不在跑才拉起。守门：主循环之前不得出现无条件 stopClient，且必须按 isClientRunning 分流。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'jobs', 'rotate-accounts.js'), 'utf-8');
+  const inner = src.match(/async function rotateAllInner\(\)[\s\S]*?\n\}/);
+  assert.ok(inner, '应能定位 rotateAllInner');
+  const head = inner[0].split('for (const acct of accounts)')[0];
+  const headCode = codeOf(head);
+  assert.ok(!/await stopClient\(\)/.test(headCode),
+    'rotateAllInner 前置不得无条件 stopClient：热切换路径下客户端必须保持运行');
+  assert.ok(/const clientWasRunning = await isClientRunning\(\)/.test(headCode),
+    '应按 isClientRunning() 分流热切换与冷切换');
+  assert.ok(/客户端在场，走热切换/.test(src), '热切换分支应有可检索的日志');
 });
 
 t('轮换逐账号失败计入 failed 且不丢结果', () => {

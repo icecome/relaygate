@@ -22,12 +22,23 @@ function lockFile() {
   return path.join(config.workspaceDir, '.trae-api', 'scheduler.lock');
 }
 
+/**
+ * 具名锁文件路径。
+ *
+ * 轮换锁与调度锁必须分文件：两者作用对象不同（「本进程是否排程」vs
+ * 「是否有进程正在动客户端进程与 auth 文件」）。共用一个文件会让
+ * 「调度器已持锁」把轮换永久挡在门外，而轮换本来只在调度器内部被调用。
+ */
+function lockFileNamed(name) {
+  return path.join(config.workspaceDir, '.trae-api', `${name}.lock`);
+}
+
 /** 锁被视为陈旧的最长时间：超过则不再信任其中记录的 PID。 */
 const STALE_MS = 12 * 60 * 60 * 1000; // 12h
 
-function readLock() {
+function readLock(file) {
   try {
-    const raw = fs.readFileSync(lockFile(), 'utf8');
+    const raw = fs.readFileSync(file || lockFile(), 'utf8');
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
@@ -48,11 +59,12 @@ function pidAlive(pid) {
 }
 
 /**
- * 尝试获取锁。
+ * 尝试获取指定文件上的锁。
+ * @param {string} file 锁文件绝对路径
  * @returns {{acquired:boolean, holderPid?:number, reason?:string}}
  */
-function acquire() {
-  const existing = readLock();
+function acquireAt(file) {
+  const existing = readLock(file);
   if (existing && Number(existing.pid) !== process.pid) {
     const fresh = Date.now() - (Number(existing.startedAt) || 0) < STALE_MS;
     if (fresh && pidAlive(existing.pid)) {
@@ -60,15 +72,15 @@ function acquire() {
     }
     // 陈旧锁（进程已死或太久未更新）→ 接管
     try {
-      fs.unlinkSync(lockFile());
+      fs.unlinkSync(file);
     } catch {
       /* 已被别的进程清掉也无妨 */
     }
   }
   try {
-    fs.mkdirSync(path.dirname(lockFile()), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(
-      lockFile(),
+      file,
       JSON.stringify({ pid: process.pid, startedAt: Date.now(), host: config.host, port: config.port }),
       'utf8',
     );
@@ -78,16 +90,39 @@ function acquire() {
   }
 }
 
-/** 释放锁（仅当锁属于本进程时删除，避免误删其他进程刚拿到的锁）。 */
-function release() {
-  const existing = readLock();
+/** 释放指定文件上的锁（仅当锁属于本进程时删除，避免误删其他进程刚拿到的锁）。 */
+function releaseAt(file) {
+  const existing = readLock(file);
   if (existing && Number(existing.pid) !== process.pid) return false;
   try {
-    fs.unlinkSync(lockFile());
+    fs.unlinkSync(file);
     return true;
   } catch {
     return false;
   }
 }
 
-module.exports = { acquire, release, lockFile, readLock, pidAlive, STALE_MS };
+/** 尝试获取调度锁。 */
+function acquire() {
+  return acquireAt(lockFile());
+}
+
+/** 释放调度锁。 */
+function release() {
+  return releaseAt(lockFile());
+}
+
+/** 获取具名锁（如 'rotate-accounts'）。语义与 acquire 完全一致，只是落在不同文件。 */
+function acquireNamed(name) {
+  return acquireAt(lockFileNamed(name));
+}
+
+/** 释放具名锁；仅当锁属于本进程时删除。 */
+function releaseNamed(name) {
+  return releaseAt(lockFileNamed(name));
+}
+
+module.exports = {
+  acquire, release, lockFile, readLock, pidAlive, STALE_MS,
+  acquireNamed, releaseNamed, lockFileNamed,
+};
