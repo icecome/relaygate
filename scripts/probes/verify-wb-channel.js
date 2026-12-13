@@ -65,6 +65,11 @@ ok('X-Agent-Runtime = local-agent', () => assert.strictEqual(chat['X-Agent-Runti
 ok('X-Agent-Type = main', () => assert.strictEqual(chat['X-Agent-Type'], 'main'));
 ok('X-Agent-Purpose = conversation', () => assert.strictEqual(chat['X-Agent-Purpose'], 'conversation'));
 
+console.log('[3c] 5.13 新增头（cli 2.185.0 取证）');
+ok('X-Agent-Core = agent-cli', () => assert.strictEqual(chat['X-Agent-Core'], 'agent-cli'));
+ok('不带 X-Feature-Module（桌面端 ideType 非 cli）', () => assert.strictEqual(chat['X-Feature-Module'], undefined));
+ok('不带 X-Device-Token（Turing token 由客户端持有）', () => assert.strictEqual(chat['X-Device-Token'], undefined));
+
 console.log('[4] billing 面仍是 web 身份');
 const web = wbAuth.authHeaders({ accessToken: 'tok', uid: 'u1', region: 'cn' });
 ok('authHeaders 仍带 X-Client-Platform: web', () => assert.strictEqual(web['X-Client-Platform'], 'web'));

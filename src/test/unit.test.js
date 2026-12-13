@@ -5065,6 +5065,21 @@ t('workbuddy 5.9.3 头集：acp-connection-id / X-Agent-Runtime / X-Agent-Type �
   assert.ok(/^[0-9a-f]{32}$/.test(h['X-Request-ID']), 'messageId 为去连字符 UUID');
 });
 
+t('workbuddy 5.13 头集：X-Agent-Core=agent-cli 必带，X-Feature-Module 桌面端不写', () => {
+  // 取证来源：app.asar 5.13.1（cli 2.185.0）
+  //   cli/dist/codebuddy-lite-wb.mjs#buildConversationHeaders →
+  //     [AGENT_CORE_HEADER]: "agent-cli"（无条件）
+  //     resolveFeatureModule({ideType,ideName}) 仅在两者均为 'cli' 时返回 'cli_local'，
+  //     桌面端 ideType=WorkBuddy 故不发 X-Feature-Module
+  const wbAuth = require('../workbuddy/auth');
+  const h = wbAuth.chatHeaders({ accessToken: 't', uid: 'u', region: 'cn' });
+  assert.strictEqual(h['X-Agent-Core'], 'agent-cli');
+  assert.strictEqual(h['X-Feature-Module'], undefined, '桌面端不写 X-Feature-Module（那是 cli 身份的头）');
+  // X-Device-Token 是 Turing 设备 token，仅在客户端持有 device token 时才带；
+  // 网关照旧不带（billing 面实测无该头同样 200），不能为了「头多」而伪造。
+  assert.strictEqual(h['X-Device-Token'], undefined);
+});
+
 t('workbuddy 会话键派生：同一 stickyKey 得到同一 acp-connection-id，不同 stickyKey 不同', () => {
   const dispatch = require('../model-router/dispatch');
   const a = dispatch.wbConversationOpts({ stickyKey: 'sess-1' });

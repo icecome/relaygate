@@ -11,9 +11,9 @@
  *   - chat:        POST {chatHost}/v2/chat/completions（OpenAI 兼容 SSE）
  *   - 刷新:        POST https://www.codebuddy.cn/v2/plugin/auth/token/refresh（X-Refresh-Token 头，空体 {}）
  *   - 余额/验证:   POST {billingBase}/billing/meter/get-user-resource-summary
- *   统一认证头：Authorization Bearer + 桌面端身份（UA "WorkBuddy/5.9.3 … CLI/2.165.0"、
+ *   统一认证头：Authorization Bearer + 桌面端身份（UA "WorkBuddy/<桌面版本> … CLI/<CLI 版本>"、
  *   X-IDE-Type/Name/Version、X-Private-Data、x-codebuddy-request、acp-connection-id、
- *   X-Agent-Runtime/X-Agent-Type）+ X-User-Id + X-Domain + X-Product: SaaS
+ *   X-Agent-Runtime/X-Agent-Type/X-Agent-Core）+ X-User-Id + X-Domain + X-Product: SaaS
  *   红线：chat 请求绝不携带 X-Refresh-Token。
  *
  * 2026-10-21 渠道校验事故（HTTP 400 code=11128「Illegal API invocation from an
@@ -226,6 +226,9 @@ function chatHeaders(info, opts = {}) {
   //   - 多出 acp-connection-id（会话级 UUID，同会话稳定）、X-Agent-Runtime、X-Agent-Type；
   //   - X-Request-ID 与 X-Conversation-Message-ID 是同一个「去连字符 UUID」（messageId），
   //     不再是 conversationRequestId；X-Conversation-Request-ID 才是会话请求键。
+  // 5.13.0（cli 2.185.0）追加 X-Agent-Core: agent-cli，buildConversationHeaders 与
+  // applyGatewayHeaders 两条路径都无条件写入；同批的 X-Feature-Module 只在
+  // ideType/ideName 均为 cli 时才写（桌面端不写），故此处也不带。
   const messageId = crypto.randomUUID().replace(/-/g, '');
   const base = {
     'Accept': 'application/json',
@@ -250,6 +253,7 @@ function chatHeaders(info, opts = {}) {
     'X-Agent-Runtime': opts.runtime || 'local-agent',
     'X-Agent-Type': opts.agentType || 'main',
     'X-Agent-Purpose': opts.purpose || 'conversation',
+    'X-Agent-Core': opts.agentCore || WB_IDENTITY.agentCore,
   };
   return Object.assign(base, traceHeaders(), opts.extra || {});
 }

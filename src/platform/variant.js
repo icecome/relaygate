@@ -187,13 +187,17 @@ const VARIANTS = {
     // resources/app.asar 里 main/server.js 的 buildVlmGatewayHeaders 与
     // applyGatewayHeaders（见 docs/05-incidents/workbuddy-channel-detection-2026-10-21.md）。
     identity: {
-      userAgent: 'WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0',
+      userAgent: 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0',
       productCode: 'workbuddy',
       product: 'SaaS',
       // 桌面端版本：X-IDE-Version 与 UA 的第一段都取它
-      appVersion: '5.12.3',
+      appVersion: '5.13.1',
       // 随包 CLI 版本：UA 末段，取自 cli/package.json 的 publishConfig.customPackage.version
-      cliVersion: '2.181.0',
+      cliVersion: '2.185.0',
+      // 5.13.0 起 buildConversationHeaders 无条件写 X-Agent-Core: agent-cli（cli 2.185.0 取证）。
+      // 同批新增的 X-Feature-Module 只在 ideType/ideName 均为 cli 时才写（值为 cli_local），
+      // 桌面端 ideType=WorkBuddy，故不声明——多写一个上游不发的头同样是形状偏差。
+      agentCore: 'agent-cli',
       // 客户端固定带 X-Private-Data: true（关闭「隐私数据通道」）
       privateData: 'true',
       // X-IDE-Type / X-IDE-Name 恒为 WorkBuddy（桌面端写死）

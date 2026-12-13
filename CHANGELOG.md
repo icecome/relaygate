@@ -7,6 +7,28 @@
 
 ## Unreleased
 
+### WorkBuddy 客户端 5.13.1 指纹与头集跟进（2026-12-13）
+
+- **客户端升级**：WorkBuddy 已升到 **5.13.1 / CLI 2.185.0**（本机安装于 12-13 19:00），
+  项目声明停在 5.12.3 / 2.181.0。`node scripts/check-wb-fingerprint.js` 直接报出两处漂移。
+- **`--update` 现在连 UA 模板一起改**：过去它只改 `appVersion` / `cliVersion`，
+  UA 里的版本号是硬编码模板，得人工再核一遍（5.12.3 那次就是靠人肉核对才没漏）。
+  现在 UA 由前两个字段派生重写，并且**比对行里也加了 UA**——声明与发送不一致本身就是漂移，
+  而渠道校验真正读到的是 UA。跑完 `node scripts/check-wb-fingerprint.js` 三项全绿。
+- **头集核对（不是只看版本号）**：`scripts/probes/wb-header-diff.js 5.12.3 5.13.1`
+  → 67 → 71 个头名，新增 `X-Agent-Core`、`X-Device-Token`、`X-Feature-Module`、
+  `X-Forwarded-For`，无移除，形状位无变化。
+  - **`X-Agent-Core: agent-cli` 已补上**：`buildConversationHeaders` 与 `applyGatewayHeaders`
+    两条路径都无条件写它（cli 2.185.0 逐字取证），属于桌面端真实形状。
+  - **`X-Feature-Module` 刻意不发**：`resolveFeatureModule` 只在 `ideType` 与 `ideName`
+    同时为 `cli` 时返回 `cli_local`，桌面端 `ideType=WorkBuddy`，官方本来就不发这个头。
+  - **`X-Device-Token` 刻意不发**：Turing 设备 token 由客户端进程持有，网关照旧不带
+    （billing 面实测无该头同样 200）。伪造一个假 token 比不带更容易被判异常。
+  - `X-Forwarded-For` 是出站代理链路用的，不属于 chat 身份头。
+- **测试**：`unit.test.js` 335 全绿（+1：5.13 新头集）；
+  `scripts/probes/verify-wb-channel.js` 39 项全过（+3）。
+- **生效方式**：网关需重启加载新的 UA / `X-IDE-Version` / `X-Agent-Core` 声明。
+
 ### 账号池：整池被滚动窗口占满时请求空等 30 秒后报 429（2026-12-07）
 
 - **现象**：客户端调 `wb/deepseek-v4.1-flash` 偶发

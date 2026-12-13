@@ -95,6 +95,11 @@ function declaredVersions() {
   return { app: m ? m[1] : null, cli: c ? c[1] : null, ua: u ? u[1] : null };
 }
 
+/** UA 模板：桌面端两条路径都写 `WorkBuddy/<app> WorkBuddy/<app> CLI/<cli>`。 */
+function expectedUa(app, cli) {
+  return cli ? `WorkBuddy/${app} WorkBuddy/${app} CLI/${cli}` : `WorkBuddy/${app} WorkBuddy/${app}`;
+}
+
 function main() {
   const wantUpdate = process.argv.includes('--update');
   const discovered = asarPath();
@@ -113,6 +118,15 @@ function main() {
     ['appVersion', decl.app, real.appVersion, real.appVersion != null],
     ['cliVersion', decl.cli, real.cliVersion, real.cliVersion != null],
   ].filter(([, , , have]) => have);
+  // UA 单独比对：`--update` 过去只改 appVersion/cliVersion，UA 里的版本号是硬编码
+  // 模板，必须人工再改一次——5.12.3 那次就是靠人肉核对才没漏。UA 与版本字段
+  // 不一致本身就是漂移（UA 是渠道校验真正读到的那个值），这里一并钉住。
+  const uaApp = real.appVersion != null ? real.appVersion : decl.app;
+  const uaCli = real.cliVersion != null ? real.cliVersion : decl.cli;
+  if (uaApp) {
+    const want = expectedUa(uaApp, uaCli);
+    rows.push(['userAgent', decl.ua, want, true]);
+  }
   console.log('[wb-fingerprint] 客户端指纹对比（声明 vs 本机真实安装）：');
   if (discovered) console.log(`  安装来源：${discovered.asar}（${discovered.source}）`);
   let drift = false;
@@ -130,7 +144,7 @@ function main() {
     console.log('  处置：升级客户端后执行 node scripts/check-wb-fingerprint.js --update');
     return 1;
   }
-  // --update：把 variant.js 里 WORKBUDDY 段的 appVersion/cliVersion 改成本机真实版本。
+  // --update：把 variant.js 里 WORKBUDDY 段的 appVersion/cliVersion/userAgent 改成本机真实值。
   // 只动 WORKBUDDY 块（用键名锚点定位），不碰其他平台的同名键。
   const src = fs.readFileSync(VARIANT, 'utf8');
   const anchor = src.indexOf('[WORKBUDDY]');
@@ -147,16 +161,21 @@ function main() {
   let updated = block;
   if (real.appVersion != null) updated = updated.replace(/appVersion:\s*'[^']*'/, `appVersion: '${real.appVersion}'`);
   if (real.cliVersion != null) updated = updated.replace(/cliVersion:\s*'[^']*'/, `cliVersion: '${real.cliVersion}'`);
+  // UA 由上面两个字段派生重写，不再留人工核对这一步（漏改等于声明与发送不一致）。
+  const ua = expectedUa(
+    real.appVersion != null ? real.appVersion : decl.app,
+    real.cliVersion != null ? real.cliVersion : decl.cli,
+  );
+  updated = updated.replace(/userAgent:\s*'WorkBuddy\/[^']*'/, `userAgent: '${ua}'`);
   if (updated === block) {
-    console.error('[wb-fingerprint] 未找到可替换的 appVersion/cliVersion 声明');
+    console.error('[wb-fingerprint] 未找到可替换的 appVersion/cliVersion/userAgent 声明');
     return 1;
   }
   fs.writeFileSync(VARIANT, src.slice(0, anchor) + updated + src.slice(end));
-  console.log(`[wb-fingerprint] variant.js 已更新：app=${real.appVersion} cli=${real.cliVersion}（来源 ${real.source}）`);
-  console.log('  提醒：重启服务生效；UA 模板（identity.userAgent）里内嵌的版本号也要同步核对，');
-  console.log('  或临时用 WB_UA 环境变量覆盖。');
+  console.log(`[wb-fingerprint] variant.js 已更新：app=${real.appVersion} cli=${real.cliVersion} ua=${ua}（来源 ${real.source}）`);
+  console.log('  提醒：重启服务生效；头集是否有增删用 node scripts/probes/wb-header-diff.js <旧 asar> <新 asar> 核对。');
   return 0;
 }
 
 if (require.main === module) process.exit(main());
-module.exports = { asarVersion, registryVersion, declaredVersions };
+module.exports = { asarVersion, registryVersion, declaredVersions, expectedUa };
