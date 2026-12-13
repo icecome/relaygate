@@ -29,6 +29,29 @@
   `scripts/probes/verify-wb-channel.js` 39 项全过（+3）。
 - **生效方式**：网关需重启加载新的 UA / `X-IDE-Version` / `X-Agent-Core` 声明。
 
+### WorkBuddy 凭据目录换代：适配 5.13.x 的 ~/.workbuddy/auth（2026-12-13）
+
+- **背景**：5.13.x 起 `auth-storage-location.js#migrateLegacyWorkbuddyAuthStorage`
+  在启动时把 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info`
+  复制到 **`~/.workbuddy/auth/`** 并写 `.migrated` 标记，之后客户端只读写新位置
+  （根目录可由 `WORKBUDDY_CONFIG_DIR` 覆盖）。旧代码把旧路径写死在 6 个文件里。
+- **不改会静默失效（两条，都不报错）**：
+  - 轮换把种子写进客户端不再读的旧文件 → 切号后客户端不热加载、活跃分不涨；
+  - `auth-sync` 一直盯着迁移快照的 mtime → 用户重新登录后池里的 token 永不更新。
+  与 5.12.3 那次「安装布局变了导致指纹检查空转」是同一类失效。
+- **修法**：目录来源收敛到 `platform/variant#clientAuthDirs` / `clientAuthDirInUse`，
+  新版目录优先、旧目录兜底（5.12.x 及更早的机器上新版目录不存在，仍走旧路径）。
+  `discoverAccounts` / `pickSkeleton` 两代目录都扫：迁移只复制主文件，
+  旧的 `.bak-*` / `.seed.*` 留在原地，只扫一个目录会让升级后「一个备份都发现不了」。
+- **行为兼容**：`clientAuthDir()` 现在返回**首个候选**（= 新版 `~/.workbuddy/auth`），
+  需要「哪个目录真有文件」的调用方改用 `clientAuthDirInUse()`；`clientAuthDirs()` 给出全部候选。
+  `WB_AUTH_DIR` 环境变量仍优先于全部探测逻辑。
+- **同步改到的入口**：`rotate-auth-dir` / `rotate-accounts` / `rotate-seed` / `auth-sync`、
+  `/v1/workbuddy/local` 与 `/v1/admin/channels` 的加密探测、以及
+  `import-wb-auth` / `wb-decrypt-auth` / `wb-client-logout` / `wb-switch-account` 四个运维脚本。
+- **测试**：`unit.test.js` 336 全绿（+3：双布局选择、`WORKBUDDY_CONFIG_DIR` 覆盖、
+  `clientAuthDir` 语义变更）。完整取证件 `docs/05-incidents/workbuddy-5.13-auth-layout-2026-12-13.md`。
+
 ### 账号池：整池被滚动窗口占满时请求空等 30 秒后报 429（2026-12-07）
 
 - **现象**：客户端调 `wb/deepseek-v4.1-flash` 偶发

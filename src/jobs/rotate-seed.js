@@ -121,20 +121,31 @@ function seedAccount(acct, opts = {}) {
  *  所以骨架必须来自未经轮换写过的源。
  */
 function pickSkeleton(uid) {
+  const authName = path.basename(AUTH_FILE);
+  // 两代布局都扫：5.13.x 迁移后权威骨架可能只留在旧目录（迁移只复制主文件，
+  // .bak-* 与更早的完整备份原地不动），只看 AUTH_DIR 会让骨架退化到最小形态。
+  const dirs = [];
+  for (const d of [AUTH_DIR, ...variant.clientAuthDirs(variant.WORKBUDDY)]) {
+    if (d && !dirs.includes(d)) dirs.push(d);
+  }
   try {
     const candidates = [];
-    for (const f of fs.readdirSync(AUTH_DIR)) {
-      if (!f.startsWith('workbuddy-desktop.')) continue;
-      if (f === 'workbuddy-desktop.info') continue;
-      if (f.includes('.seed.')) continue;
-      if (!f.endsWith('.info') && !f.includes('.bak-')) continue;
-      const p = path.join(AUTH_DIR, f);
-      let j;
-      try { j = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; }
-      if (!j.account || j.account.uid !== uid) continue;
-      // 只接受字段足够完整的骨架（缺 uin 的多半是被污染的种子回写）
-      if (j.account.uin == null) continue;
-      candidates.push({ p, mtime: fs.statSync(p).mtimeMs, j });
+    for (const dir of dirs) {
+      let entries = [];
+      try { entries = fs.readdirSync(dir); } catch { continue; }
+      for (const f of entries) {
+        if (!f.startsWith('workbuddy-desktop.')) continue;
+        if (f === authName) continue;
+        if (f.includes('.seed.')) continue;
+        if (!f.endsWith('.info') && !f.includes('.bak-')) continue;
+        const p = path.join(dir, f);
+        let j;
+        try { j = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; }
+        if (!j.account || j.account.uid !== uid) continue;
+        // 只接受字段足够完整的骨架（缺 uin 的多半是被污染的种子回写）
+        if (j.account.uin == null) continue;
+        candidates.push({ p, mtime: fs.statSync(p).mtimeMs, j });
+      }
     }
     candidates.sort((a, b) => b.mtime - a.mtime);
     return candidates.length ? candidates[0].j : null;

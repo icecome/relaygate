@@ -240,9 +240,18 @@ const VARIANTS = {
       // 换请求无效、续期无效。社区案例显示它是封号/积分清零的前置信号。
       accountRestricted: 11140,
     },
-    // 桌面客户端凭据文件（导入 / 轮换用）
+    // 桌面客户端凭据文件（导入 / 轮换用）。两代布局并存：
+    //   旧（≤ 5.12.x）：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
+    //   新（≥ 5.13.x）：~/.workbuddy/auth/workbuddy-desktop.info
+    // 5.13.x 首次启动时 main/auth-storage-location.js#migrateLegacyWorkbuddyAuthStorage
+    // 把旧文件复制到新位置并写 .migrated 标记，此后客户端只读写新位置。只认旧目录
+    // 会让轮换/同步往一个客户端不再读的文件里写——和 5.12.3 那次「布局变了导致指纹检查
+    // 静默失效」同一类故障，必须两边都探测。新目录可由 WORKBUDDY_CONFIG_DIR 覆盖
+    // （客户端 runtime-context2.js 的同一环境变量语义）。
     clientAuth: {
       dirName: ['CodeBuddyExtension', 'Data', 'Public', 'auth'],
+      daemonDirName: ['.workbuddy', 'auth'],
+      configDirEnv: 'WORKBUDDY_CONFIG_DIR',
       fileName: 'workbuddy-desktop.info',
     },
   },
@@ -729,11 +738,58 @@ function validRegion(r) {
   return r === 'global' ? 'global' : 'cn';
 }
 
-/** 桌面客户端 auth 目录绝对路径（仅 WorkBuddy 有；无则返回 null）。 */
-function clientAuthDir(platformId = WORKBUDDY) {
+/**
+ * 桌面客户端 auth 目录的全部候选，按「客户端当前实际读写的位置」排序。
+ *
+ * 新版（≥ 5.13.x）daemon 布局优先：客户端启动时先把旧文件迁移到新目录并写
+ * `.migrated` 标记，之后只认新位置；此时旧目录里的文件是迁移快照，继续往里写
+ * 等于写进死信（客户端不读，轮换与 auth-sync 全部空转）。旧布局只在没有新版
+ * 目录时兜底，保证 5.12.x 及更早仍可用。
+ *
+ * 显式 WB_AUTH_DIR 由调用方（rotate-auth-dir / auth-sync）先行短路，不在此处混入。
+ *
+ * @returns {string[]} 绝对路径数组；无 clientAuth 声明的平台返回空数组
+ */
+function clientAuthDirs(platformId = WORKBUDDY) {
   const spec = variantOf(platformId).clientAuth;
-  if (!spec) return null;
-  return path.join(process.env.LOCALAPPDATA || os.homedir() || '', ...spec.dirName);
+  if (!spec) return [];
+  const home = os.homedir() || '';
+  const out = [];
+  if (spec.daemonDirName) {
+    const cfgDir = process.env[spec.configDirEnv || ''] || '';
+    const base = cfgDir.trim() ? path.resolve(cfgDir.trim()) : path.join(home, spec.daemonDirName[0]);
+    out.push(path.join(base, ...spec.daemonDirName.slice(1)));
+  }
+  out.push(path.join(process.env.LOCALAPPDATA || home, ...spec.dirName));
+  return out;
+}
+
+/**
+ * 桌面客户端 auth 目录绝对路径（仅 WorkBuddy 有；无则返回 null）。
+ *
+ * 返回**首个候选**，与历史调用方语义一致；需要按「哪个目录真实存在」判定时用
+ * clientAuthDirs() + clientAuthDirInUse()。
+ */
+function clientAuthDir(platformId = WORKBUDDY) {
+  const dirs = clientAuthDirs(platformId);
+  return dirs.length ? dirs[0] : null;
+}
+
+/**
+ * 实际生效的 auth 目录：第一个含 auth 文件的候选；都不含文件时返回首个候选
+ * （调用方还要往里写种子，需要一个确定的落点）。
+ *
+ * @param {(p:string)=>boolean} [exists] 测试用依赖注入
+ */
+function clientAuthDirInUse(platformId = WORKBUDDY, exists) {
+  const fs = require('fs');
+  const isFile = exists || ((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+  const dirs = clientAuthDirs(platformId);
+  const name = (variantOf(platformId).clientAuth || {}).fileName;
+  for (const d of dirs) {
+    if (name && isFile(path.join(d, name))) return d;
+  }
+  return dirs.length ? dirs[0] : null;
 }
 
 /** 规范化 Qoder realm；无法识别时归 intl（运营面端点双区域同构，域名是唯一差异）。 */
@@ -859,6 +915,8 @@ module.exports = {
   regionOf,
   validRegion,
   clientAuthDir,
+  clientAuthDirs,
+  clientAuthDirInUse,
   qoderRealm,
   qoderRealmConfig,
   qoderRealmOfAccount,

@@ -31,7 +31,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const AUTH_DIR = process.env.WB_AUTH_DIR || path.join(process.env.LOCALAPPDATA || '', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+// 两代布局（≤ 5.12.x 的 %LOCALAPPDATA% 与 ≥ 5.13.x 的 ~/.workbuddy/auth）由
+// platform/variant 统一给出；WB_AUTH_DIR 仍可显式覆盖。
+const variant = require('../src/platform/variant');
+const AUTH_DIR = process.env.WB_AUTH_DIR || variant.clientAuthDirInUse(variant.WORKBUDDY);
 const OUT_DIR = (() => {
   const i = process.argv.indexOf('--out');
   return i >= 0 && process.argv[i + 1] ? path.resolve(process.argv[i + 1]) : path.join(__dirname, '..', 'output', '.wb-decrypt');

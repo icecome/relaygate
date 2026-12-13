@@ -27,7 +27,10 @@ const store = require('../src/credentials/store');
 const wbAuth = require('../src/workbuddy/auth');
 const wbChat = require('../src/workbuddy/chat');
 
-const AUTH_DIR = process.env.WB_AUTH_DIR || path.join(process.env.LOCALAPPDATA || '', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+// 两代布局（≤ 5.12.x 的 %LOCALAPPDATA% 与 ≥ 5.13.x 的 ~/.workbuddy/auth）由
+// platform/variant 统一给出；WB_AUTH_DIR 仍可显式覆盖。
+const variant = require('../src/platform/variant');
+const AUTH_DIR = process.env.WB_AUTH_DIR || variant.clientAuthDirInUse(variant.WORKBUDDY);
 const APPLY = process.argv.includes('--apply');
 const CHAT = process.argv.includes('--chat');
 

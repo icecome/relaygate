@@ -21,12 +21,13 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const store = require('../src/credentials/store');
-const wbAuth = require('../src/workbuddy/auth');
-
-const AUTH_DIR = path.join(process.env.LOCALAPPDATA || '', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+// 两代布局（≤ 5.12.x 的 %LOCALAPPDATA% 与 ≥ 5.13.x 的 ~/.workbuddy/auth）由
+// platform/variant 统一给出；WB_AUTH_DIR 仍可显式覆盖。
+const variant = require('../src/platform/variant');
+const AUTH_DIR = process.env.WB_AUTH_DIR || variant.clientAuthDirInUse(variant.WORKBUDDY);
 const PLAIN_DIR = path.join(__dirname, '..', 'logs', '_wb-plain');
-const AUTH_FILE = path.join(AUTH_DIR, 'workbuddy-desktop.info');
-const LOGGED_OUT = path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
+const AUTH_FILE = path.join(AUTH_DIR, variant.variantOf(variant.WORKBUDDY).clientAuth.fileName);
+const LOGGED_OUT = AUTH_FILE + '.logged-out';
 const APP = 'C:\\opt\\software\\Tencent\\WorkBuddy\\WorkBuddy.exe';
 
 function arg(name) {

@@ -13,6 +13,9 @@ const { stateFile } = require('../lib/paths');
 const { sleep } = require('../lib/util');
 const { AUTH_DIR, AUTH_FILE, resolveAuthDir, readUid, discoverAccounts } = require('./rotate-auth-dir');
 
+// auth 主文件名（客户端两代布局同名，只在 platform/variant 声明一次）
+const AUTH_NAME = path.basename(AUTH_FILE);
+
 // auth 目录定位与账号发现已抽到 rotate-auth-dir.js：该能力与 rotate-seed 共用，
 // 留在本文件会形成 rotate-accounts 与 rotate-seed 的循环依赖。
 const SWITCH_WAIT_MS = 60000;
@@ -423,7 +426,7 @@ function ensureSeedBackups() {
 
 /** 客户端登出标记的绝对路径（与客户端 `getLogoutMarkerPath` 同构：auth 文件路径 + `.logged-out`）。 */
 function logoutMarkerPath() {
-  return path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
+  return path.join(AUTH_DIR, AUTH_NAME + '.logged-out');
 }
 
 /**
@@ -523,9 +526,11 @@ function replaceAuthFile(src, expectUid) {
 }
 
 function switchTo(account) {
-  const src = account.backup === 'workbuddy-desktop.info'
+  // account.path 由 discoverAccounts 给出（可能落在另一代布局目录里，见 rotate-auth-dir）；
+  // 缺失时按旧口径拼 AUTH_DIR + 文件名兜底。
+  const src = account.backup === path.basename(AUTH_FILE)
     ? AUTH_FILE
-    : path.join(AUTH_DIR, account.backup);
+    : (account.path || path.join(account.dir || AUTH_DIR, account.backup));
   if (!fs.existsSync(src)) return { ok: false, msg: '备份不存在: ' + account.backup };
   if (src === AUTH_FILE) {
     // 目标就是当前文件：只清标记，不重写（避免自拷贝与无谓的 watcher 抖动）
@@ -542,7 +547,7 @@ function switchTo(account) {
   const cur = readUid();
   let backupPath = null;
   if (cur && cur !== account.uid) {
-    backupPath = path.join(AUTH_DIR, 'workbuddy-desktop.info.bak-' + cur.slice(0, 8));
+    backupPath = path.join(AUTH_DIR, AUTH_NAME + '.bak-' + cur.slice(0, 8));
     try {
       fs.copyFileSync(AUTH_FILE, backupPath);
     } catch (e) {
@@ -870,9 +875,9 @@ async function switchAccountInner(uid) {
 
   const cur = readUid();
   // 备份当前 auth（即使目标与当前相同也先备份当前）
-  if (cur && cur !== acct.uid && acct.backup !== 'workbuddy-desktop.info') {
+  if (cur && cur !== acct.uid && acct.backup !== AUTH_NAME) {
     try {
-      fs.copyFileSync(AUTH_FILE, path.join(AUTH_DIR, 'workbuddy-desktop.info.bak-' + cur.slice(0, 8)));
+      fs.copyFileSync(AUTH_FILE, path.join(AUTH_DIR, AUTH_NAME + '.bak-' + cur.slice(0, 8)));
     } catch { /* 备份失败不阻断 */ }
   }
   // 种子里的 token 必须是最新续期后的值（旧值客户端续期必失败）
@@ -893,7 +898,7 @@ async function switchAccountInner(uid) {
   if (!clientWasRunning) {
     await sleep(1000);
   }
-  const r = replaceAuthFile(acct.backup === 'workbuddy-desktop.info' ? AUTH_FILE : path.join(AUTH_DIR, acct.backup), acct.uid);
+  const r = replaceAuthFile(acct.backup === AUTH_NAME ? AUTH_FILE : (acct.path || path.join(acct.dir || AUTH_DIR, acct.backup)), acct.uid);
   if (!r.ok) {
     if (!clientWasRunning) await startClient();
     return { ok: false, msg: r.msg };
@@ -947,7 +952,7 @@ async function switchAccountInner(uid) {
  * @returns {{exists:boolean, uid:string|null, hasToken:boolean, loggedOut:boolean, mtimeMs:number|null}}
  */
 function readAuthIdentity() {
-  const marker = path.join(AUTH_DIR, 'workbuddy-desktop.info.logged-out');
+  const marker = path.join(AUTH_DIR, AUTH_NAME + '.logged-out');
   const loggedOut = fs.existsSync(marker);
   let st = null;
   try { st = fs.statSync(AUTH_FILE); } catch { /* 文件不存在 */ }

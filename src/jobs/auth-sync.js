@@ -22,6 +22,7 @@ const path = require('path');
 const crypto = require('crypto');
 const config = require('../config');
 const store = require('../credentials/store');
+const variant = require('../platform/variant');
 
 const GE = { file: 'WBEF1', field: 'WBEV1', record: 'WBER1', stream: 'WBES1' };
 const FRAMING_ID = { file: 1, field: 2, record: 3, stream: 4 };
@@ -48,8 +49,16 @@ function decryptValue(v, key) {
   } catch { return null; }
 }
 
+/**
+ * 客户端凭据目录：WB_AUTH_DIR 覆盖 → 客户端当前实际读写的布局。
+ *
+ * 5.13.x 起客户端把 auth 文件迁到 ~/.workbuddy/auth 并在旧目录写 `.migrated`，
+ * 之后只读写新位置。此处若仍钉死旧路径，同步会一直盯着迁移快照：
+ * 用户重新登录后 mtime 不再变化，池子里的 token 永远停在升级那一刻。
+ */
 function authDir() {
-  return process.env.WB_AUTH_DIR || path.join(process.env.LOCALAPPDATA || '', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+  if (process.env.WB_AUTH_DIR) return process.env.WB_AUTH_DIR;
+  return variant.clientAuthDirInUse(variant.WORKBUDDY);
 }
 
 /** 已处理文件的指纹（mtimeMs:size），避免重复解密。 */
@@ -96,9 +105,10 @@ function expiryFromAuthFile(auth, accessToken, refreshToken) {
 async function syncOnce(opts = {}) {
   if (!config.wbAuthSyncEnabled) return { updated: false, reason: 'disabled' };
   const dir = authDir();
-  const file = path.join(dir, 'workbuddy-desktop.info');
+  const name = variant.variantOf(variant.WORKBUDDY).clientAuth.fileName;
+  const file = path.join(dir, name);
   // 登出标记存在 → 客户端处于未登录态，别把残留文件当会话。
-  if (fs.existsSync(path.join(dir, 'workbuddy-desktop.info.logged-out'))) return { updated: false, reason: 'logged_out' };
+  if (fs.existsSync(path.join(dir, name + '.logged-out'))) return { updated: false, reason: 'logged_out' };
   let st;
   try { st = fs.statSync(file); } catch { return { updated: false, reason: 'no_auth_file' }; }
   const fp = `${st.mtimeMs}:${st.size}`;

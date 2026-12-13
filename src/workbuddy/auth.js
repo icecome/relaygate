@@ -2,8 +2,10 @@
 /**
  * workbuddy/auth.js — WorkBuddy（腾讯 CodeBuddy 系）认证与账号接入。
  *
- * 凭据来源（对标 trae 的 storage.json 抓取）：桌面客户端登录态为明文 JSON，
- * 位于 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info，
+ * 凭据来源（对标 trae 的 storage.json 抓取）：桌面客户端登录态为 JSON 文件。
+ * 两代布局并存，路径统一由 platform/variant#clientAuthDirs 给出：
+ *   - ≤ 5.12.x：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
+ *   - ≥ 5.13.x：~/.workbuddy/auth/workbuddy-desktop.info（首次启动时自动迁移旧文件）
  * 结构为 { account:{uid,nickname,phoneNumber,...}, auth:{accessToken, refreshToken,
  * expiresIn(60d), refreshExpiresIn(90d), expiresAt(ms), domain} }。
  *
@@ -34,8 +36,10 @@ const WB_HOSTS = variant.variantOf(variant.WORKBUDDY).hosts;
 const WB_IDENTITY = variant.variantOf(variant.WORKBUDDY).identity;
 const WB_ERR = variant.variantOf(variant.WORKBUDDY).errors;
 
-const DEFAULT_AUTH_DIR = path.join(process.env.LOCALAPPDATA || '', 'CodeBuddyExtension', 'Data', 'Public', 'auth');
-const AUTH_FILE_NAME = 'workbuddy-desktop.info';
+// 凭据目录与文件名都取自 platform/variant：客户端两代布局（≤ 5.12.x 的
+// %LOCALAPPDATA%\CodeBuddyExtension\... 与 ≥ 5.13.x 的 ~/.workbuddy/auth）
+// 由 clientAuthDirs 统一给出，本文件不再各写一份路径。
+const AUTH_FILE_NAME = variant.variantOf(variant.WORKBUDDY).clientAuth.fileName;
 const UA = process.env.WB_UA || WB_IDENTITY.userAgent;
 const APP_VERSION = process.env.WB_APP_VERSION || WB_IDENTITY.appVersion;
 const CLI_VERSION = process.env.WB_CLI_VERSION || WB_IDENTITY.cliVersion;
@@ -52,18 +56,31 @@ const DOMAINS = WB_HOSTS.domain;
 const regionOf = variant.regionOf;
 const validRegion = variant.validRegion;
 
-/** 定位桌面端 auth 文件：优先主文件，否则取最新的轮转备份。 */
+/**
+ * 定位桌面端 auth 文件：两代布局的主文件优先（新版 ~/.workbuddy/auth 在前），
+ * 其次取最新的轮转备份。
+ *
+ * 按目录逐个判定而不是只看单一目录：5.13.x 刚迁移完的机器上，
+ * 新版目录有主文件、旧目录只剩备份；反过来 5.12.x 机器上新版目录不存在。
+ * 两代都看才能覆盖「升级中」「未升级」「降级回滚」三种状态。
+ */
 function locateAuthFile() {
-  const main = path.join(DEFAULT_AUTH_DIR, AUTH_FILE_NAME);
-  if (fs.existsSync(main)) return main;
-  if (!fs.existsSync(DEFAULT_AUTH_DIR)) return null;
-  const candidates = fs.readdirSync(DEFAULT_AUTH_DIR)
-    .filter((f) => f.startsWith('workbuddy-desktop.') && f.endsWith('.info'))
-    .map((f) => {
-      const full = path.join(DEFAULT_AUTH_DIR, f);
-      return { full, mtime: fs.statSync(full).mtimeMs };
-    })
-    .sort((a, b) => b.mtime - a.mtime);
+  const dirs = variant.clientAuthDirs(variant.WORKBUDDY);
+  const mainName = AUTH_FILE_NAME;
+  for (const dir of dirs) {
+    const main = path.join(dir, mainName);
+    if (fs.existsSync(main)) return main;
+  }
+  const candidates = [];
+  for (const dir of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.startsWith('workbuddy-desktop.') || !f.endsWith('.info')) continue;
+      const full = path.join(dir, f);
+      try { candidates.push({ full, mtime: fs.statSync(full).mtimeMs }); } catch { /* 跳过不可读 */ }
+    }
+  }
+  candidates.sort((a, b) => b.mtime - a.mtime);
   return candidates.length ? candidates[0].full : null;
 }
 

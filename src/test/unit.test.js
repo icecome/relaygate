@@ -3251,8 +3251,40 @@ t('业务码取自 variant：签到已签码与限流码', () => {
 t('clientAuthDir：仅 WorkBuddy 有桌面凭据目录', () => {
   const v = require('../platform/variant');
   assert.strictEqual(v.clientAuthDir('trae'), null);
+  // clientAuthDir 返回首个候选 = 新版 daemon 布局（≥ 5.13.x）
   const dir = v.clientAuthDir('workbuddy');
-  assert.ok(dir && dir.endsWith(path.join('CodeBuddyExtension', 'Data', 'Public', 'auth')));
+  assert.ok(dir && dir.endsWith(path.join('.workbuddy', 'auth')));
+  // 旧布局仍在候选里，5.12.x 及更早的机器靠它兜底
+  const dirs = v.clientAuthDirs('workbuddy');
+  assert.ok(dirs.some((d) => d.endsWith(path.join('CodeBuddyExtension', 'Data', 'Public', 'auth'))));
+});
+
+/*
+ * 2026-12-13 客户端 5.13.1：auth 文件从 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth
+ * 迁到 ~/.workbuddy/auth（main/auth-storage-location.js#migrateLegacyWorkbuddyAuthStorage，
+ * 迁移后旧目录只剩快照）。只认旧目录会让轮换把种子写进客户端不读的文件、
+ * auth-sync 永远盯着不再变化的迁移快照——与 5.12.3 那次「布局变了导致检查静默失效」同类。
+ */
+t('clientAuthDirInUse：按含 auth 文件的布局选目录（两代共存）', () => {
+  const v = require('../platform/variant');
+  const dirs = v.clientAuthDirs('workbuddy');
+  const name = v.variantOf('workbuddy').clientAuth.fileName;
+  // 新版目录有主文件 → 选新版
+  assert.strictEqual(v.clientAuthDirInUse('workbuddy', (p) => p === path.join(dirs[0], name)), dirs[0]);
+  // 只有旧目录有 → 选旧目录（5.12.x 未升级的机器）
+  assert.strictEqual(v.clientAuthDirInUse('workbuddy', (p) => p === path.join(dirs[1], name)), dirs[1]);
+  // 都没有 → 首个候选（种子需要确定的落点）
+  assert.strictEqual(v.clientAuthDirInUse('workbuddy', () => false), dirs[0]);
+  // WORKBUDDY_CONFIG_DIR 覆盖新版根目录（客户端同名环境变量语义）
+  const saved = process.env.WORKBUDDY_CONFIG_DIR;
+  try {
+    const custom = path.join(path.sep, 'tmp', 'wbcfg');
+    process.env.WORKBUDDY_CONFIG_DIR = custom;
+    assert.strictEqual(v.clientAuthDirs('workbuddy')[0], path.join(path.resolve(custom), 'auth'));
+  } finally {
+    if (saved === undefined) delete process.env.WORKBUDDY_CONFIG_DIR;
+    else process.env.WORKBUDDY_CONFIG_DIR = saved;
+  }
 });
 
 console.log('credentials/credits 纯计算');

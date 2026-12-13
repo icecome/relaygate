@@ -34,15 +34,18 @@ router.get('/local', admin, (req, res) => {
       // 会让用户反复登录反复撞墙，必须把两种情况分开讲。
       const fs = require('fs');
       const path = require('path');
-      const dir = variant.clientAuthDir(variant.WORKBUDDY);
+      const dirs = variant.clientAuthDirs(variant.WORKBUDDY);
+      const name = variant.variantOf(variant.WORKBUDDY).clientAuth.fileName;
       let encrypted = false;
       try {
-        if (dir && fs.existsSync(dir)) {
+        for (const dir of dirs) {
+          if (!dir || !fs.existsSync(dir)) continue;
           for (const f of fs.readdirSync(dir)) {
             if (!f.startsWith('workbuddy-desktop') || !f.endsWith('.info')) continue;
             const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
             if (j && j.auth && j.auth.accessToken && typeof j.auth.accessToken === 'object') { encrypted = true; break; }
           }
+          if (encrypted) break;
         }
       } catch { /* 探测失败按未登录处理 */ }
       return res.json({
@@ -52,7 +55,7 @@ router.get('/local', admin, (req, res) => {
           ? '客户端已登录，但凭据已被客户端加密（2026-09-24 起，token 为 $wbEncrypted 对象，'
             + '密钥由客户端进程持有、离线无法解密）。请改用「粘贴凭据导入」，'
             + '并按 docs/02-technical/workbuddy-at-rest-crypto.md 先解出明文 JWT。'
-          : '未找到 WorkBuddy 桌面端登录态（%LOCALAPPDATA%\\CodeBuddyExtension\\Data\\Public\\auth\\workbuddy-desktop.info）',
+          : `未找到 WorkBuddy 桌面端登录态（${dirs.map((d) => path.join(d, name)).join(' 或 ')}）`,
       });
     }
     res.json({

@@ -76,12 +76,13 @@ function localProbe(platformId) {
     // readAuthFile() 返回 null 有两种原因，必须分开：客户端没登录（用户去登录就行），
     // 与客户端已登录但凭据已加密（2026-09-24 起，去登录也没用，必须走粘贴导入）。
     // 混成一句「未找到登录态」会让用户反复登录、反复撞墙——这是实测踩过的坑。
-    const dir = variant.clientAuthDir(variant.WORKBUDDY);
+    const dirs = variant.clientAuthDirs(variant.WORKBUDDY);
     let encrypted = false;
     try {
       const fs = require('fs');
       const path = require('path');
-      if (dir && fs.existsSync(dir)) {
+      for (const dir of dirs) {
+        if (!dir || !fs.existsSync(dir)) continue;
         for (const f of fs.readdirSync(dir)) {
           if (!f.startsWith('workbuddy-desktop') || !f.endsWith('.info')) continue;
           const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
@@ -90,6 +91,7 @@ function localProbe(platformId) {
             break;
           }
         }
+        if (encrypted) break;
       }
     } catch { /* 探测失败按未登录处理，不阻断其余平台 */ }
     return {
