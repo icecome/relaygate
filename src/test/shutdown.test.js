@@ -226,6 +226,53 @@ t('过期（超 STALE_MS）的锁被忽略并接管', () => {
   lock.release();
 });
 
+/*
+ * 2026-12-14：startedAt 只在获取时写一次，长任务（一轮轮换 8 账号 ×
+ * 60~90s）期间不刷新；中途崩溃后 pid 被新进程复用，pidAlive 恒真，
+ * 锁被判为持有满 12h，后续所有轮换触发都被跳过且没有收尾行。
+ * touchLock 把 startedAt 变成心跳，崩溃后最迟一个心跳周期即可接管。
+ */
+t('touchLock：心跳刷新 startedAt，且只对属于自己的锁生效', () => {
+  const lock = require('../jobs/scheduler-lock');
+  const file = lock.lockFileNamed('heartbeat-probe');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const old = Date.now() - (lock.STALE_MS - 5000);
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, startedAt: old }), 'utf8');
+  const before = lock.readLock(file);
+  assert.strictEqual(before.startedAt, old);
+  assert.strictEqual(lock.touchLock(file), true, '自己的锁应刷新成功');
+  const after = lock.readLock(file);
+  assert.ok(after.startedAt > old, '心跳必须推进 startedAt');
+  assert.ok(after.heartbeatAt, '心跳应留下 heartbeatAt');
+
+  // 不属于本进程 → 不刷新
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid + 1, startedAt: old }), 'utf8');
+  assert.strictEqual(lock.touchLock(file), false, '他人的锁不得被本进程刷新');
+  fs.unlinkSync(file);
+});
+
+t('startHeartbeat：持锁期间心跳持续，stop 后停止写入', async () => {
+  const lock = require('../jobs/scheduler-lock');
+  const name = 'heartbeat-timer';
+  const file = lock.lockFileNamed(name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try { fs.unlinkSync(file); } catch { /* 无残留 */ }
+  const got = lock.acquireNamed(name);
+  assert.strictEqual(got.acquired, true);
+  const stamp0 = lock.readLock(file).startedAt;
+  assert.strictEqual(lock.touchLock(file), true);
+  const stamp1 = lock.readLock(file).startedAt;
+  assert.ok(stamp1 >= stamp0, 'touch 应可原地推进');
+  // 定时器本体在 HEARTBEAT_MS 之后才动，这里只验 stop 能立刻停手
+  const stop = lock.startHeartbeat(name);
+  assert.strictEqual(typeof stop, 'function');
+  stop();
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, startedAt: 1 }), 'utf8');
+  await new Promise((r) => setTimeout(r, 5));
+  assert.strictEqual(lock.readLock(file).startedAt, 1, 'stop 之后不应再有心跳写入');
+  lock.releaseNamed(name);
+});
+
 // 汇总
 
 async function main() {

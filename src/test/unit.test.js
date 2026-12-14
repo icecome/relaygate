@@ -3287,6 +3287,78 @@ t('clientAuthDirInUse：按含 auth 文件的布局选目录（两代共存）',
   }
 });
 
+t('clientAuthDirInUse：新目录有 .migrated 时不再被旧目录文件拉回', () => {
+  const v = require('../platform/variant');
+  const dirs = v.clientAuthDirs('workbuddy');
+  const name = v.variantOf('workbuddy').clientAuth.fileName;
+  const migrated = path.join(dirs[0], `${name}.migrated`);
+  // 两代目录都还留着 auth 文件，同时新目录带迁移标记：必须判新目录
+  const both = (p) => p === path.join(dirs[0], name) || p === path.join(dirs[1], name) || p === migrated;
+  assert.strictEqual(v.clientAuthDirInUse('workbuddy', both), dirs[0]);
+  // 迁移标记优先于「旧目录文件存在」——旧目录的残留 .logged-out 不会让轮换失败
+  const onlyOld = (p) => p === path.join(dirs[1], name) || p === migrated;
+  assert.strictEqual(v.clientAuthDirInUse('workbuddy', onlyOld), dirs[0]);
+});
+
+/*
+ * 2026-12-14 事故：客户端升级 5.13.x 后账号轮换静默失效。
+ * 根因是 src/jobs/rotate-auth-dir.js 在模块加载期把 AUTH_DIR/AUTH_FILE 固化：
+ * 迁移发生在客户端首次启动时，网关先起就会把目录定格在迁移前的旧快照上，
+ * 之后整条轮换链写/盯的都是客户端不读的位置，且不报错（面板仍显示已切换）。
+ */
+t('rotate-auth-dir：目录按需解析，不随模块加载期冻结', () => {
+  const v = require('../platform/variant');
+  const fsx = require('fs');
+  const osx = require('os');
+  const dir = require('../jobs/rotate-auth-dir');
+  assert.strictEqual(typeof dir.authDir, 'function');
+  assert.strictEqual(typeof dir.authFile, 'function');
+  assert.strictEqual(dir.AUTH_DIR, undefined, '不得再导出加载期常量');
+  assert.strictEqual(dir.AUTH_FILE, undefined, '不得再导出加载期常量');
+  assert.strictEqual(dir.authFile(), path.join(dir.authDir(), v.variantOf('workbuddy').clientAuth.fileName));
+
+  // 切换 WB_AUTH_DIR 后立即生效（模拟迁移把生效目录换掉）
+  const saved = process.env.WB_AUTH_DIR;
+  const tmp = path.join(osx.tmpdir(), `rg-authdir-${Date.now()}`);
+  try {
+    fsx.mkdirSync(tmp, { recursive: true });
+    process.env.WB_AUTH_DIR = tmp;
+    assert.strictEqual(dir.authDir(), tmp);
+    assert.strictEqual(path.dirname(dir.authFile()), tmp);
+  } finally {
+    if (saved === undefined) delete process.env.WB_AUTH_DIR;
+    else process.env.WB_AUTH_DIR = saved;
+    try { fsx.rmSync(tmp, { recursive: true, force: true }); } catch { /* 清理失败不影响判据 */ }
+  }
+});
+
+t('rotate-auth-dir：当前主文件的 mtime 不再写死为 0（否则被旧快照盖掉）', () => {
+  const fsx = require('fs');
+  const osx = require('os');
+  const dir = require('../jobs/rotate-auth-dir');
+  const saved = process.env.WB_AUTH_DIR;
+  const tmp = path.join(osx.tmpdir(), `rg-authcur-${Date.now()}`);
+  const main = path.join(tmp, 'workbuddy-desktop.info');
+  const stale = path.join(tmp, 'workbuddy-desktop.info.bak-deadbeef');
+  try {
+    fsx.mkdirSync(tmp, { recursive: true });
+    process.env.WB_AUTH_DIR = tmp;
+    const payload = (uid) => JSON.stringify({ account: { uid, nickname: 'n' }, auth: { accessToken: 'a' } });
+    fsx.writeFileSync(stale, payload('uid-cur'));
+    // 旧快照 mtime 更早，当前主文件更新
+    const old = new Date(Date.now() - 60000);
+    fsx.utimesSync(stale, old, old);
+    fsx.writeFileSync(main, payload('uid-cur'));
+    const found = dir.discoverAccounts().filter((a) => a.uid === 'uid-cur');
+    assert.strictEqual(found.length, 1, '同一 uid 只保留一条');
+    assert.strictEqual(found[0].path, main, '当前主文件比迁移快照新，必须取主文件');
+  } finally {
+    if (saved === undefined) delete process.env.WB_AUTH_DIR;
+    else process.env.WB_AUTH_DIR = saved;
+    try { fsx.rmSync(tmp, { recursive: true, force: true }); } catch { /* 清理失败不影响判据 */ }
+  }
+});
+
 console.log('credentials/credits 纯计算');
 t('roundCredits 消除浮点噪声', () => {
   const { roundCredits } = require('../credentials/credits');

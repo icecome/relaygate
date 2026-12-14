@@ -47,7 +47,8 @@ function t(name, fn) { queue.push({ name, fn }); }
 
 const store = require('../credentials/store');
 const seed = require('../jobs/rotate-seed');
-const { discoverAccounts, AUTH_DIR } = require('../jobs/rotate-auth-dir');
+const { discoverAccounts, authDir } = require('../jobs/rotate-auth-dir');
+const AUTH_DIR = authDir();
 
 fs.mkdirSync(AUTH_DIR, { recursive: true });
 
@@ -316,6 +317,74 @@ t('续期错误信息：非 revoked 的 401 不误判为吊销', async () => {
     );
   } finally {
     stub.restore();
+  }
+});
+
+/*
+ * 2026-12-14：客户端升级 5.13.x 后账号轮换静默失效。
+ *
+ * 迁移发生在客户端首次启动（写 ${AUTH_DIR}/workbuddy-desktop.info.migrated），
+ * 而网关通常先于客户端启动。修复前 rotate-auth-dir 在模块加载期把 AUTH_DIR /
+ * AUTH_FILE 固化成常量，于是进程生命周期内一直指着迁移前的旧目录：种子写进
+ * 客户端不读的位置、auth-sync 盯着不再变化的快照，面板却仍显示「已切换」。
+ *
+ * 这里把「加载时旧布局 → 运行期完成迁移」这个时序做成用例，钉住两个不变量：
+ *   1. authDir() 每次现算，迁移后立即指向新目录；
+ *   2. seedAll 写入的种子落在新目录，旧目录一份不多。
+ */
+t('运行期完成迁移后，authDir 与播种立即跟到新目录（加载期不得固化）', () => {
+  const variant = require('../platform/variant');
+  const dir = require('../jobs/rotate-auth-dir');
+  const seedMod = require('../jobs/rotate-seed');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-migrate-'));
+  const oldDir = path.join(root, 'old-auth');
+  const newDir = path.join(root, 'new-auth');
+  fs.mkdirSync(oldDir, { recursive: true });
+  fs.mkdirSync(newDir, { recursive: true });
+  const payload = (uid) => JSON.stringify({
+    account: { uid, nickname: `n-${uid.slice(0, 4)}`, uin: 330109315551 },
+    auth: { accessToken: `at-${uid}`, refreshToken: `rt-${uid}` },
+    accounts: [{ uid, uin: 330109315551 }],
+    allAccounts: [{ uid, uin: 330109315551 }],
+  });
+
+  // 阶段一：客户端还在旧布局，网关此刻启动
+  fs.writeFileSync(path.join(oldDir, 'workbuddy-desktop.info'), payload('uid-old-layout'));
+  const saved = {
+    authDir: dir.authDir,
+    authFile: dir.authFile,
+    dirs: variant.clientAuthDirs,
+    inUse: variant.clientAuthDirInUse,
+    wbAuthDir: process.env.WB_AUTH_DIR,
+  };
+  try {
+    // 显式 WB_AUTH_DIR 优先于目录探测（这是有意的覆盖语义），本用例要考探测，先摘掉
+    delete process.env.WB_AUTH_DIR;
+    variant.clientAuthDirs = () => [newDir, oldDir];
+    variant.clientAuthDirInUse = () => (fs.existsSync(path.join(newDir, 'workbuddy-desktop.info.migrated')) ? newDir : oldDir);
+    assert.strictEqual(dir.authDir(), oldDir, '阶段一应指向旧布局');
+
+    // 阶段二：客户端升级完成迁移（主文件复制 + .migrated）
+    fs.writeFileSync(path.join(newDir, 'workbuddy-desktop.info'), payload('uid-old-layout'));
+    fs.writeFileSync(path.join(newDir, 'workbuddy-desktop.info.migrated'), JSON.stringify({ version: 1, result: 'copied' }));
+    assert.strictEqual(dir.authDir(), newDir, '迁移后必须立即指向新目录');
+    assert.strictEqual(dir.authFile(), path.join(newDir, 'workbuddy-desktop.info'));
+
+    // 阶段三：播种必须落在新目录
+    const r = seedMod.seedAll({ force: true });
+    const written = r.ok.map((x) => x.file);
+    assert.ok(written.length > 0, '应至少写出一份种子');
+    assert.ok(written.every((f) => f.startsWith(newDir)), `种子必须写进新目录，实际：${written.join(',')}`);
+    assert.strictEqual(
+      fs.readdirSync(oldDir).filter((f) => f.includes('.seed.')).length,
+      0,
+      '旧目录不得新增种子（客户端不读，等于丢号）',
+    );
+  } finally {
+    variant.clientAuthDirs = saved.dirs;
+    variant.clientAuthDirInUse = saved.inUse;
+    if (saved.wbAuthDir !== undefined) process.env.WB_AUTH_DIR = saved.wbAuthDir;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* 清理失败不影响判据 */ }
   }
 });
 
