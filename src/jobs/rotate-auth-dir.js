@@ -34,13 +34,26 @@ function resolveAuthDir() {
   return variant.clientAuthDirInUse(variant.WORKBUDDY);
 }
 
-const AUTH_DIR = resolveAuthDir();
-const AUTH_FILE = path.join(AUTH_DIR, variant.variantOf(variant.WORKBUDDY).clientAuth.fileName);
+/**
+ * 目录与文件路径必须每次现算，不能在模块加载期固化。
+ *
+ * 5.13.x 迁移发生在客户端首次启动时（实测 2026-12-14T05:44 才写出
+ * ~/.workbuddy/auth/.migrated），而网关通常先于客户端启动：模块加载期算出的
+ * 结果会定格在迁移前的旧目录，之后整条轮换链写/盯的都是客户端不读的快照，
+ * 表现为「客户端更新后轮换静默失效、面板仍显示已切换」。
+ *
+ * 显式 WB_AUTH_DIR 与 rotate-settings.authDir 仍是最高优先，这两个来源本身
+ * 就是人的显式选择，不需要跟随客户端迁移漂移。
+ */
+function authDir() { return resolveAuthDir(); }
+function authFile() {
+  return path.join(authDir(), variant.variantOf(variant.WORKBUDDY).clientAuth.fileName);
+}
 
 /** 当前 auth 文件对应的 uid。 */
-function readUid() {
+function readUid(file) {
   try {
-    const j = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8'));
+    const j = JSON.parse(fs.readFileSync(file || authFile(), 'utf8'));
     return j.account && j.account.uid;
   } catch { return null; }
 }
@@ -56,7 +69,9 @@ function readUid() {
 function discoverAccounts() {
   const found = [];
   const dirs = [];
-  for (const d of [AUTH_DIR, ...variant.clientAuthDirs(variant.WORKBUDDY)]) {
+  const primary = authDir();
+  const primaryFile = authFile();
+  for (const d of [primary, ...variant.clientAuthDirs(variant.WORKBUDDY)]) {
     if (d && !dirs.includes(d)) dirs.push(d);
   }
   for (const dir of dirs) {
@@ -89,12 +104,24 @@ function discoverAccounts() {
       }
     } catch { /* 目录不存在 */ }
   }
-  // 当前 auth 文件也是账号
-  const cur = readUid();
-  if (cur && !found.find((a) => a.uid === cur)) {
-    found.push({ uid: cur, label: 'current', backup: path.basename(AUTH_FILE), dir: AUTH_DIR, path: AUTH_FILE, mtime: 0 });
+  // 当前 auth 文件也是账号。mtime 取真实值：旧实现写死 0，只要同一 uid 在任意
+  // 备份目录里还有一份「迁移快照」，快照就会盖掉当前条目，切回起始账号时把陈旧
+  // token 写回正在使用的文件。用真实 mtime 后当前文件天然是该 uid 最新的一份。
+  const cur = readUid(primaryFile);
+  if (cur) {
+    const existing = found.find((a) => a.uid === cur);
+    let mtime = 0;
+    try { mtime = fs.statSync(primaryFile).mtimeMs; } catch { /* 读不到就保持最小 */ }
+    if (!existing) {
+      found.push({ uid: cur, label: 'current', backup: path.basename(primaryFile), dir: primary, path: primaryFile, mtime });
+    } else if (mtime > existing.mtime) {
+      existing.backup = path.basename(primaryFile);
+      existing.dir = primary;
+      existing.path = primaryFile;
+      existing.mtime = mtime;
+    }
   }
   return found;
 }
 
-module.exports = { AUTH_DIR, AUTH_FILE, resolveAuthDir, readUid, discoverAccounts };
+module.exports = { authDir, authFile, resolveAuthDir, readUid, discoverAccounts };

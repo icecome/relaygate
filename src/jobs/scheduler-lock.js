@@ -60,6 +60,14 @@ function pidAlive(pid) {
 
 /**
  * 尝试获取指定文件上的锁。
+ *
+ * 判活是双条件（pid 存活 + 锁没超过 STALE_MS），两者都会被长任务撑破：
+ * `startedAt` 只在获取时写一次，一轮轮换要 8 账号 × 60~90s，中途崩溃后
+ * `pidAlive` 又可能因为 pid 被新进程复用而持续为真 → 锁被占满 12h，
+ * 表现为「轮换跑了半截没有任何收尾行，之后再触发一直被跳过」。
+ * 因此持有方要周期 touchLock，让 startedAt 成为心跳而非获取时刻；
+ * 心跳间隔远小于 STALE_MS，崩溃后最迟一个心跳周期就能被接管。
+ *
  * @param {string} file 锁文件绝对路径
  * @returns {{acquired:boolean, holderPid?:number, reason?:string}}
  */
@@ -87,6 +95,25 @@ function acquireAt(file) {
     return { acquired: true };
   } catch (e) {
     return { acquired: false, reason: `write_failed:${e.message}` };
+  }
+}
+
+/**
+ * 刷新锁的心跳（仅当锁属于本进程）。
+ * @returns {boolean} 是否刷新成功（锁已不属于本进程时返回 false，调用方应停止心跳）
+ */
+function touchLock(file) {
+  const existing = readLock(file);
+  if (!existing || Number(existing.pid) !== process.pid) return false;
+  try {
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...existing, startedAt: Date.now(), heartbeatAt: Date.now() }),
+      'utf8',
+    );
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -122,7 +149,30 @@ function releaseNamed(name) {
   return releaseAt(lockFileNamed(name));
 }
 
+/** 心跳间隔：远小于 STALE_MS，崩溃后最多一个间隔即可被接管。 */
+const HEARTBEAT_MS = 30 * 1000;
+
+/**
+ * 长任务持锁期间的心跳定时器（unref，调用方必须 stop）。
+ *
+ * 为什么用定时器而不是在循环里手动调：轮换的每条 await 路径（停客户端、
+ * 等进程出现、等身份稳定）单独就可能跨过 STALE_MS 的判定窗口，任一路径
+ * 漏调心跳就退化成「中途崩溃后锁占满 12h」的原问题。定时器覆盖全部路径。
+ *
+ * @param {string} name 具名锁名
+ * @returns {() => void} stop
+ */
+function startHeartbeat(name) {
+  const file = lockFileNamed(name);
+  const timer = setInterval(() => {
+    if (!touchLock(file)) clearInterval(timer);
+  }, HEARTBEAT_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => clearInterval(timer);
+}
+
 module.exports = {
   acquire, release, lockFile, readLock, pidAlive, STALE_MS,
   acquireNamed, releaseNamed, lockFileNamed,
+  touchLock, startHeartbeat, HEARTBEAT_MS,
 };

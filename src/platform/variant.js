@@ -779,13 +779,26 @@ function clientAuthDir(platformId = WORKBUDDY) {
  * 实际生效的 auth 目录：第一个含 auth 文件的候选；都不含文件时返回首个候选
  * （调用方还要往里写种子，需要一个确定的落点）。
  *
+ * 两代目录可能**同时**含 auth 文件：5.13.x 迁移是把旧文件复制到新目录，旧目录
+ * 那份成为死快照。候选顺序已经把新版放在前面，这里再补一条显式判据——新目录
+ * 存在迁移标记（`.migrated`，客户端迁移完成后写出）或迁移报告时直接认定新目录，
+ * 不再看旧目录里是否还留着文件。旧目录里的残留标记（`.logged-out`）因此不会
+ * 让轮换误判失败。
+ *
  * @param {(p:string)=>boolean} [exists] 测试用依赖注入
  */
 function clientAuthDirInUse(platformId = WORKBUDDY, exists) {
   const fs = require('fs');
   const isFile = exists || ((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
   const dirs = clientAuthDirs(platformId);
-  const name = (variantOf(platformId).clientAuth || {}).fileName;
+  const spec = variantOf(platformId).clientAuth || {};
+  const name = spec.fileName;
+  if (dirs.length > 1 && name) {
+    const fresh = dirs[0];
+    const migrated = isFile(path.join(fresh, `${name}.migrated`))
+      || isFile(path.join(fresh, `${name}.migration.json`));
+    if (migrated) return fresh;
+  }
   for (const d of dirs) {
     if (name && isFile(path.join(d, name))) return d;
   }

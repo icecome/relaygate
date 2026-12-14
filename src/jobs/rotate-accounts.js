@@ -11,10 +11,12 @@ const { execFile, execFileSync } = require('child_process');
 const { writeJsonAtomic, writeFileAtomic } = require('../lib/atomic-write');
 const { stateFile } = require('../lib/paths');
 const { sleep } = require('../lib/util');
-const { AUTH_DIR, AUTH_FILE, resolveAuthDir, readUid, discoverAccounts } = require('./rotate-auth-dir');
+const { authDir, authFile, resolveAuthDir, readUid, discoverAccounts } = require('./rotate-auth-dir');
 
 // auth 主文件名（客户端两代布局同名，只在 platform/variant 声明一次）
-const AUTH_NAME = path.basename(AUTH_FILE);
+// 目录会在客户端升级迁移时改变，文件名不变：不能由 AUTH_FILE 现算，否则进入
+// 模块时就把命名钉死在一代布局上。
+const AUTH_NAME = 'workbuddy-desktop.info';
 
 // auth 目录定位与账号发现已抽到 rotate-auth-dir.js：该能力与 rotate-seed 共用，
 // 留在本文件会形成 rotate-accounts 与 rotate-seed 的循环依赖。
@@ -426,7 +428,7 @@ function ensureSeedBackups() {
 
 /** 客户端登出标记的绝对路径（与客户端 `getLogoutMarkerPath` 同构：auth 文件路径 + `.logged-out`）。 */
 function logoutMarkerPath() {
-  return path.join(AUTH_DIR, AUTH_NAME + '.logged-out');
+  return path.join(authDir(), AUTH_NAME + '.logged-out');
 }
 
 /**
@@ -493,7 +495,7 @@ function writeAuthFileAtomicFrom(src, expectUid) {
     return { ok: false, msg: '清除登出标记失败: ' + e.message };
   }
   // writeFileAtomic 失败返回 false（不抛），必须显式判断
-  if (!writeFileAtomic(AUTH_FILE, raw, { encoding: 'utf-8' })) {
+  if (!writeFileAtomic(authFile(), raw, { encoding: 'utf-8' })) {
     return { ok: false, msg: '写入 auth 文件失败（临时文件或 rename 失败）' };
   }
   // 回读校验：确认落盘内容就是目标账号
@@ -516,8 +518,8 @@ function writeAuthFileAtomicFrom(src, expectUid) {
  */
 function replaceAuthFile(src, expectUid) {
   if (!fs.existsSync(src)) return { ok: false, msg: '备份不存在: ' + src };
-  // src 可能就是 AUTH_FILE 本身（切回当前号）：此时无需校验目标 uid
-  const isSelf = path.resolve(src) === path.resolve(AUTH_FILE);
+  // src 可能就是当前 auth 主文件本身（切回当前号）：此时无需校验目标 uid
+  const isSelf = path.resolve(src) === path.resolve(authFile());
   const want = expectUid || (isSelf ? null : (() => {
     try { return JSON.parse(fs.readFileSync(src, 'utf8')).account.uid || null; } catch { return null; }
   })());
@@ -527,12 +529,13 @@ function replaceAuthFile(src, expectUid) {
 
 function switchTo(account) {
   // account.path 由 discoverAccounts 给出（可能落在另一代布局目录里，见 rotate-auth-dir）；
-  // 缺失时按旧口径拼 AUTH_DIR + 文件名兜底。
-  const src = account.backup === path.basename(AUTH_FILE)
-    ? AUTH_FILE
-    : (account.path || path.join(account.dir || AUTH_DIR, account.backup));
+  // 缺失时按文件名兜底。
+  const mainFile = authFile();
+  const src = account.backup === AUTH_NAME
+    ? mainFile
+    : (account.path || path.join(account.dir || authDir(), account.backup));
   if (!fs.existsSync(src)) return { ok: false, msg: '备份不存在: ' + account.backup };
-  if (src === AUTH_FILE) {
+  if (path.resolve(src) === path.resolve(mainFile)) {
     // 目标就是当前文件：只清标记，不重写（避免自拷贝与无谓的 watcher 抖动）
     try {
       const marker = logoutMarkerPath();
@@ -547,9 +550,9 @@ function switchTo(account) {
   const cur = readUid();
   let backupPath = null;
   if (cur && cur !== account.uid) {
-    backupPath = path.join(AUTH_DIR, AUTH_NAME + '.bak-' + cur.slice(0, 8));
+    backupPath = path.join(authDir(), AUTH_NAME + '.bak-' + cur.slice(0, 8));
     try {
-      fs.copyFileSync(AUTH_FILE, backupPath);
+      fs.copyFileSync(mainFile, backupPath);
     } catch (e) {
       // 备份失败不再静默：没有回滚点就不该继续覆盖
       return { ok: false, msg: '备份当前 auth 失败，放弃切换: ' + e.message };
@@ -588,6 +591,8 @@ function switchTo(account) {
  */
 const ROTATE_LOCK_NAME = 'rotate-accounts';
 let rotateRunning = false;
+/** 持锁期间的心跳 stop 函数；null 表示未持锁或已停。 */
+let rotateHeartbeat = null;
 
 /**
  * 取轮换互斥：进程内布尔 + 跨进程具名锁。
@@ -610,11 +615,17 @@ function acquireRotateLock() {
     return { ok: false, msg: `另一个实例正在执行轮换（pid=${got.holderPid || '?'}），本次跳过`, holderPid: got.holderPid };
   }
   rotateRunning = true;
+  // 一轮轮换按账号数 × 停留时长运行，长于锁的陈旧窗口；崩溃时若锁里只有
+  // 「获取时刻」，pid 被复用就会让锁一直判为持有，后续触发全部被跳过，
+  // 且没有任何收尾行可查。心跳让 startedAt 反映真实存活。
+  try { rotateHeartbeat = lock.startHeartbeat(ROTATE_LOCK_NAME); } catch { rotateHeartbeat = null; }
   return { ok: true };
 }
 
 function releaseRotateLock() {
   rotateRunning = false;
+  try { if (rotateHeartbeat) rotateHeartbeat(); } catch { /* 心跳已停 */ }
+  rotateHeartbeat = null;
   try { require('./scheduler-lock').releaseNamed(ROTATE_LOCK_NAME); } catch { /* 释放失败不影响结果 */ }
 }
 
@@ -877,7 +888,7 @@ async function switchAccountInner(uid) {
   // 备份当前 auth（即使目标与当前相同也先备份当前）
   if (cur && cur !== acct.uid && acct.backup !== AUTH_NAME) {
     try {
-      fs.copyFileSync(AUTH_FILE, path.join(AUTH_DIR, AUTH_NAME + '.bak-' + cur.slice(0, 8)));
+      fs.copyFileSync(authFile(), path.join(authDir(), AUTH_NAME + '.bak-' + cur.slice(0, 8)));
     } catch { /* 备份失败不阻断 */ }
   }
   // 种子里的 token 必须是最新续期后的值（旧值客户端续期必失败）
@@ -898,7 +909,7 @@ async function switchAccountInner(uid) {
   if (!clientWasRunning) {
     await sleep(1000);
   }
-  const r = replaceAuthFile(acct.backup === AUTH_NAME ? AUTH_FILE : (acct.path || path.join(acct.dir || AUTH_DIR, acct.backup)), acct.uid);
+  const r = replaceAuthFile(acct.backup === AUTH_NAME ? authFile() : (acct.path || path.join(acct.dir || authDir(), acct.backup)), acct.uid);
   if (!r.ok) {
     if (!clientWasRunning) await startClient();
     return { ok: false, msg: r.msg };
@@ -952,13 +963,13 @@ async function switchAccountInner(uid) {
  * @returns {{exists:boolean, uid:string|null, hasToken:boolean, loggedOut:boolean, mtimeMs:number|null}}
  */
 function readAuthIdentity() {
-  const marker = path.join(AUTH_DIR, AUTH_NAME + '.logged-out');
+  const marker = path.join(authDir(), AUTH_NAME + '.logged-out');
   const loggedOut = fs.existsSync(marker);
   let st = null;
-  try { st = fs.statSync(AUTH_FILE); } catch { /* 文件不存在 */ }
+  try { st = fs.statSync(authFile()); } catch { /* 文件不存在 */ }
   if (!st) return { exists: false, uid: null, hasToken: false, loggedOut, mtimeMs: null };
   try {
-    const j = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8'));
+    const j = JSON.parse(fs.readFileSync(authFile(), 'utf8'));
     const uid = j && j.account && typeof j.account.uid === 'string' ? j.account.uid : null;
     const hasToken = !!(j && j.auth && (j.auth.accessToken != null || j.auth.refreshToken != null));
     return { exists: true, uid, hasToken, loggedOut, mtimeMs: st.mtimeMs };
@@ -1157,13 +1168,13 @@ module.exports = {
   listUnseededAccounts: () => require('./rotate-seed').listUnseededAccounts(),
   listAccountsWithoutSkeleton: () => require('./rotate-seed').listAccountsWithoutSkeleton(),
   resolveAuthDir,
+  authDir,
+  authFile,
   isClientRunning,
   probeClientRunning,
   stopClient,
   startClient,
   resolveWbExe,
-  AUTH_DIR,
-  AUTH_FILE,
   readAuthIdentity,
   waitForIdentity,
   replaceAuthFile,

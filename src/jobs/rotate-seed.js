@@ -17,7 +17,10 @@ const store = require('../credentials/store');
 const variant = require('../platform/variant');
 const { writeJsonAtomic } = require('../lib/atomic-write');
 // auth 目录定位与账号发现与 rotate-accounts 共用同一实现（单向依赖，无循环）
-const { AUTH_DIR, AUTH_FILE, discoverAccounts } = require('./rotate-auth-dir');
+const { authDir, authFile, discoverAccounts } = require('./rotate-auth-dir');
+
+// 客户端两代布局的 auth 主文件名相同，与目录无关：常量而非从路径派生。
+const WORKBUDDY_INFO_NAME = 'workbuddy-desktop.info';
 
 function regionOfHost(host) {
   return variant.regionOf(host, variant.WORKBUDDY);
@@ -30,9 +33,10 @@ function chatDomain(region) {
 /** 该 uid 在 auth 目录是否已有可用备份（或为当前 auth 文件）。 */
 function hasBackupFor(uid) {
   if (!uid) return false;
-  if (fs.existsSync(AUTH_FILE)) {
+  const mainFile = authFile();
+  if (fs.existsSync(mainFile)) {
     try {
-      const j = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8'));
+      const j = JSON.parse(fs.readFileSync(mainFile, 'utf8'));
       if (j.account && j.account.uid === uid) return true;
     } catch { /* 损坏视为无备份 */ }
   }
@@ -56,8 +60,9 @@ function seedAccount(acct, opts = {}) {
   if (!acct.token && !acct.refreshToken) return { ok: false, reason: '账号缺少 token/refreshToken' };
   if (!opts.force && hasBackupFor(uid)) return { ok: false, skip: true, reason: 'auth 目录已有该账号备份，跳过' };
 
-  if (!fs.existsSync(AUTH_DIR)) {
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+  const dir = authDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
   const region = regionOfHost(acct.host);
   const expiresAtMs = acct.expiredAt ? new Date(acct.expiredAt).getTime() : Date.now() + 60 * 86400000;
@@ -100,7 +105,7 @@ function seedAccount(acct, opts = {}) {
   }
   payload.allAccounts = payload.accounts;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const file = path.join(AUTH_DIR, `workbuddy-desktop.${stamp}.seed.${crypto.randomBytes(6).toString('hex')}.info`);
+  const file = path.join(dir, `workbuddy-desktop.${stamp}.seed.${crypto.randomBytes(6).toString('hex')}.info`);
   writeJsonAtomic(file, payload, { newline: false });
   return { ok: true, file, uid, label: acct.label };
 }
@@ -121,11 +126,11 @@ function seedAccount(acct, opts = {}) {
  *  所以骨架必须来自未经轮换写过的源。
  */
 function pickSkeleton(uid) {
-  const authName = path.basename(AUTH_FILE);
+  const authName = WORKBUDDY_INFO_NAME;
   // 两代布局都扫：5.13.x 迁移后权威骨架可能只留在旧目录（迁移只复制主文件，
   // .bak-* 与更早的完整备份原地不动），只看 AUTH_DIR 会让骨架退化到最小形态。
   const dirs = [];
-  for (const d of [AUTH_DIR, ...variant.clientAuthDirs(variant.WORKBUDDY)]) {
+  for (const d of [authDir(), ...variant.clientAuthDirs(variant.WORKBUDDY)]) {
     if (d && !dirs.includes(d)) dirs.push(d);
   }
   try {
@@ -242,6 +247,6 @@ module.exports = {
   hasBackupFor,
   listUnseededAccounts,
   listAccountsWithoutSkeleton,
-  AUTH_DIR,
-  AUTH_FILE,
+  authDir,
+  authFile,
 };
