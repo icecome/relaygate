@@ -1,0 +1,5 @@
+# Shell 脚本在 Linux/macOS 下必须是 LF：
+# CRLF 会让 `for c in \` 的续行符变成 `\<CR>`，bash 报
+# "syntax error near unexpected token"。本机 core.autocrlf=true 会在检出时
+# 自动转成 CRLF，因此这里显式钉死，不依赖每台机器的 git 配置。
+*.sh text eol=lf
