@@ -19,7 +19,12 @@ const clientMeta = require('./client-meta');
 
 const DEFAULT_IDE_VERSION_CN = '0.1.50';
 const DEFAULT_IDE_VERSION_SG = '0.1.50';
-const DEFAULT_IDE_VERSION_CODE = '20260811';
+// 官方 Trae CN 抓包实测（2026-12-23，llm_utils_chat）：AHA 层
+// （x-bridge-transport=aha，app_id 1030602）上报 app_version=20261217，
+// 官方真实请求头 x-ide-version-code / x-app-version-code 均为 20261217。
+// 此前静态推断的 20260212 实为 IDE/补全层（api/ide/v1/*）的 domain config 值，
+// 与 Agent 对话层不同。'20260811' 是更早的旧 SOLO 线识别值。
+const DEFAULT_IDE_VERSION_CODE = '20261217';
 
 /**
  * 版本指纹：env 覆盖 > 真实客户端 manifest > 内置默认（按 edition 选 CN/SG）。
@@ -44,8 +49,11 @@ function getAppVersion(edition) {
 
 function getIdeVersionCode() {
   if (process.env.TRAE_IDE_VERSION_CODE) return process.env.TRAE_IDE_VERSION_CODE;
-  const meta = clientMeta.readRealClientMeta();
-  if (meta && meta.buildVersion) return meta.buildVersion;
+  // 2026-12-23 官方抓包实测：llm_utils_chat（走 AHA 层 x-bridge-transport=aha）的
+  // x-ide-version-code / x-app-version-code = 20261217，来自 AHA 层上报的 app_version；
+  // 20260212 是 IDE/补全层（api/ide/v1/*）的 domain config 值，不是对话层真值。
+  // 不是 manifest.buildVersion（那是 tronBuildVersion 2.3.122315，与真机头值不符）。
+  // 将来若 client-meta 暴露 AHA/domain config 的 versionCode，在此优先读取。
   return DEFAULT_IDE_VERSION_CODE;
 }
 

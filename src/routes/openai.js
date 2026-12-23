@@ -21,6 +21,7 @@ const catalog = require('../models/catalog');
 const { runWithContinuation, buildContinueMessages, shouldContinue } = require('../transform/continue');
 const { exportOpenAI } = require('../transform/emitters');
 const { logRequest, usageToLogFields } = require('../log/traffic');
+const debugTrace = require('../log/debug-trace');
 const { estimateCost } = require('../models/rates');
 const pool = require('../credentials/pool');
 const sticky = require('../session/sticky');
@@ -303,6 +304,7 @@ function resolveModelForPlatform(platform, model) {
 }
 
 router.post('/v1/chat/completions', async (req, res) => {
+  debugTrace.traceClientIn(req, { handler: 'chat/completions' });
   const body = req.body || {};
   const {
     model = 'auto',

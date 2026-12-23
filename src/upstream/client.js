@@ -15,6 +15,7 @@ const { sniffHead } = require('../lib/sse-sniff');
 const { retryWithBackoff } = require('./errors');
 const { createStreamHandler } = require('../transform/sse');
 const { isTruncatedFinish } = require('../transform/finish');
+const debugTrace = require('../log/debug-trace');
 const fs = require('fs');
 const path = require('path');
 
@@ -184,6 +185,9 @@ function buildBody(messages, model, stream, options, authInfo) {
       body.prompt_max_tokens = wantMax ? 936000 : 168000;
       body.mode = 'FunctionCall';
       body.ide_version = headersLib.getIdeVersion();
+      body.app_version = headersLib.getAppVersion();
+      // ide_version_code 是域内语义版本码（字符串，如 20261217），不能 Number() 化：
+      // 20260811 曾是纯数字才没暴露，换成 2.3.122315 后 Number 会得 NaN 被 JSON 序列化成 null。
       body.ide_version_code = headersLib.getIdeVersionCode();
       body.app_id = process.env.TRAE_APP_ID || '6eefa01c-1036-4c7e-9ca5-d891f63bfcd8';
       body.package_type = 'stable_cn';
@@ -225,6 +229,28 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
     const headers = auth.headersFor(authInfo, options.requestId, options.lastEventId);
     const body = buildBody(messages, model, stream, options, authInfo);
     const endpoint = `${auth.getApiHost(authInfo)}${config.upstreamChatPath}`;
+    // 调试探针：记录发往上游的请求形状（header 摘要 + body 关键字段），
+    // 与入口 client_in 事件按 turnId 对齐，用于判断官方客户端经网关的调用与
+    // 直连上游的差异。默认关闭（DEBUG_TRACE=1 开启），失败不影响转发。
+    // headers 原样传入（含 Authorization）；traceUpstream 内部只落形状，
+    // 凭据字段走 masked/sha，不落原值。
+    const traceAccount = options.accountId || (authInfo && authInfo.id) || null;
+    debugTrace.traceUpstream('request', {
+      phase: 'request',
+      endpoint,
+      account: traceAccount,
+      attemptKey: options.requestId || null,
+      headers,
+      body,
+      chat: {
+        function: body.function || null,
+        model: body.model || null,
+        stream: stream !== false,
+        tools: Array.isArray(body.tools) ? body.tools.length : 0,
+        messages: Array.isArray(messages) ? messages.length : 0,
+      },
+    });
+    const t0 = Date.now();
 
     // 与 traffic.js 同口径（m-34）：服务形态下 stdout 经 start.bat 重定向进
     // relay.out.log，每请求一行会使日志持续增长；traffic.jsonl 已完整留档，
@@ -289,22 +315,93 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
         const code = parsed && (parsed.code ?? parsed.error_code);
         if (code != null && !Number.isNaN(Number(code))) err.upstreamCode = Number(code);
       } catch { /* non-json body */ }
+      debugTrace.traceAttempt({
+        attempt: 'error',
+        status: resp.status,
+        upstreamCode: err.upstreamCode != null ? Number(err.upstreamCode) : null,
+        ms: Date.now() - t0,
+        account: traceAccount,
+        endpoint,
+        contentType: resp.headers.get('content-type') || null,
+        ttLogId: resp.headers.get('x-tt-logid') || null,
+        retryAfter: resp.headers.get('retry-after') || null,
+        bodyHead: String(text || '').slice(0, 200),
+      });
       throw err;
     }
 
-    if (stream !== false) return { body: resp.body, function: body.function };
+    if (stream !== false) {
+      debugTrace.traceAttempt({
+        attempt: 'ok',
+        status: resp.status,
+        ms: Date.now() - t0,
+        stream: true,
+        account: traceAccount,
+        endpoint,
+        contentType: resp.headers.get('content-type') || null,
+        ttLogId: resp.headers.get('x-tt-logid') || null,
+      });
+      return { body: resp.body, function: body.function };
+    }
 
     // 非流式：上游有时仍返回 SSE（Content-Type 或正文以 event:/data: 开头）
     const contentType = String(resp.headers.get('content-type') || '');
     const raw = await resp.text();
-    if (contentType.includes('text/event-stream') || looksLikeSse(raw)) {
+    const nonStreamShape = contentType.includes('text/event-stream') || looksLikeSse(raw) ? 'sse'
+      : /^\s*\{/.test(raw) ? 'json'
+        : /^\s*</.test(raw) ? 'xml'
+          : 'text';
+    const traceOk = () => debugTrace.traceAttempt({
+      attempt: 'ok',
+      status: resp.status,
+      ms: Date.now() - t0,
+      stream: false,
+      responseShape: nonStreamShape,
+      account: traceAccount,
+      endpoint,
+      contentType: resp.headers.get('content-type') || null,
+      ttLogId: resp.headers.get('x-tt-logid') || null,
+    });
+    if (nonStreamShape !== 'json') {
+      // 非 json 响应体（如 SSE 包裹或正文异常）按原形状落盘，便于事后对照
+      debugTrace.traceAttempt({
+        attempt: 'ok',
+        status: resp.status,
+        ms: Date.now() - t0,
+        stream: false,
+        responseShape: nonStreamShape,
+        account: traceAccount,
+        endpoint,
+        contentType: resp.headers.get('content-type') || null,
+        ttLogId: resp.headers.get('x-tt-logid') || null,
+        bodyHead: String(raw || '').slice(0, 120),
+      });
+    }
+    if (nonStreamShape === 'sse') {
       const data = await aggregateSseToCompletion(raw, {
         model: body.model || model || 'auto',
         userText: options.userText || '',
       });
       return { data, function: body.function };
     }
-    const data = JSON.parse(raw);
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      debugTrace.traceAttempt({
+        attempt: 'parse_fail',
+        status: resp.status,
+        ms: Date.now() - t0,
+        stream: false,
+        responseShape: nonStreamShape,
+        account: traceAccount,
+        endpoint,
+        bodyHead: String(raw || '').slice(0, 200),
+        error: e && e.message ? String(e.message).slice(0, 160) : 'JSON.parse failed',
+      });
+      throw e;
+    }
+    if (nonStreamShape === 'json') traceOk();
     return { data, function: body.function };
   }, { maxRetries: config.maxRetries, baseDelay: config.retryBaseDelay });
 }

@@ -9,6 +9,7 @@
  */
 const { sleep } = require('../lib/util');
 const variant = require('../platform/variant');
+const debugTrace = require('../log/debug-trace');
 
 const TRAE_ERR = variant.variantOf(variant.TRAE).errors;
 const WB_ERR = variant.variantOf(variant.WORKBUDDY).errors;
@@ -158,18 +159,31 @@ function classifyError(err) {
   // 模型问题非账号问题，换候选即可
   if (isModelConfigError(err)) return 'model';
   if (err.status >= 500 && err.status < 600) return '5xx';
+  // 4011 access_rejected [U002] 必须先于 rate_limit：它是上游网关的
+  // 前置抽样拒单（实测 50–70ms 即时返回、无 Retry-After、与账号/间隔/UUID
+  // 均无关），瞬时恢复，既不能冷却账号（冷却会放大成几十秒不可用），
+  // 也不是真正的限流（不记 rateStreak）。独立分类让 retryWithBackoff 用
+  // 毫秒级同号重试，而不是账号级退避。
+  if (isAccessRejectedError(err)) return 'access_rejected';
+  if (isRateLimitCode(err.upstreamCode)) return 'rate_limit';
   if (err.status === 401 || err.status === 403) return 'auth';
   // 上游 SSE 内嵌 error 事件（HTTP 200）时，错误码只能靠 err.upstreamCode 携带
-  if (isRateLimitCode(err.upstreamCode) || err.status === 429 || RATE_LIMIT_CODES.some((c) => msg.includes(String(c)))) return 'rate_limit';
+  if (err.status === 429 || RATE_LIMIT_CODES.some((c) => msg.includes(String(c)))) return 'rate_limit';
   if (err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT' || err.code === 'ECONNABORTED' || err.code === 'ENOTFOUND') {
     return 'network';
   }
   return 'other';
 }
 
-/** 上游业务码是否为限流类（SSE error 事件与异常对象共用）。 */
+/**
+ * 上游业务码是否为真实限流（SSE error 事件与异常对象共用）。
+ * 4011 已由 classifyError 归为 access_rejected（网关抽样拒单，不冷却、同号短退避重试），
+ * 不能再被当成 rate_limit 记冷却；RATE_LIMIT_CODES 保持 variant 单一事实源不动。
+ */
 function isRateLimitCode(code) {
-  return code != null && RATE_LIMIT_CODES.includes(Number(code));
+  if (code == null) return false;
+  const n = Number(code);
+  return n !== 4011 && RATE_LIMIT_CODES.includes(n);
 }
 
 /**
@@ -278,6 +292,13 @@ function isAccountRestrictedError(err) {
  * 是否为渠道校验拒绝（11128）。三路判定：业务码、HTTP 状态恰好等于该码（少见）、
  * 以及文案兜底（上游换码或改文案时仍能识别）。
  */
+function isAccessRejectedError(err) {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  if (Number(err.upstreamCode) === 4011) return true;
+  return /"code"\s*:\s*4011\b/.test(msg) || /access_rejected/i.test(msg) || /\[U002\]/.test(msg);
+}
+
 function isChannelBlockedError(err) {
   if (!err) return false;
   const msg = String(err.message || '');
@@ -321,7 +342,9 @@ function isAccountRiskControlledError(err) {
  * 把每个候选都撞一遍同一天花板并污染健康度表。
  */
 function isRetryable(kind) {
-  return kind === 'rate_limit' || kind === 'network' || kind === '5xx';
+  // access_rejected（4011）是上游抽样拒单，同账号同请求立刻重试可能即通过，
+  // 必须可重试；它不走账号冷却（见 pool.record），所以同号重试不会放大成本。
+  return kind === 'access_rejected' || kind === 'rate_limit' || kind === 'network' || kind === '5xx';
 }
 
 /**
@@ -360,12 +383,32 @@ async function retryWithBackoff(fn, opts = {}) {
       return await fn();
     } catch (err) {
       const kind = classifyError(err);
-      // 限流时上游恢复窗口远大于退避时长，同账号重试基本无意义，尽快交还账号池轮换
-      const maxAttempt = kind === 'rate_limit' ? 1 : maxRetries;
+      // 4011 抽样拒单是毫秒级瞬时态：同号立即短退避重试（上限 4 次，~0.33^4 仍失败的概率极低）。
+      // 它不走账号冷却，所以这里多试几次成本只有请求延迟，不烧账号健康度。
+      const maxAttempt = kind === 'access_rejected'
+        ? 4
+        : kind === 'rate_limit' ? 1 : maxRetries;
       const last = attempt >= maxAttempt;
+      if (debugTrace.enabled()) {
+        debugTrace.traceAttempt({
+          phase: 'retry_decision',
+          kind,
+          attempt: attempt + 1,
+          maxAttempt,
+          retry: !(!isRetryable(kind) || last),
+          waitMs: !isRetryable(kind) || last ? 0 : (kind === 'access_rejected'
+            ? 80 + attempt * 120
+            : Math.round(baseDelay * Math.pow(2, attempt))),
+          status: err && err.status != null ? err.status : null,
+          upstreamCode: err && err.upstreamCode != null ? Number(err.upstreamCode) : null,
+          error: err && err.message ? String(err.message).slice(0, 200) : null,
+        });
+      }
       if (!isRetryable(kind) || last) throw err;
-      const wait = baseDelay * Math.pow(2, attempt) + Math.random() * 1000;
-      console.log(`[retry] ${kind}, waiting ${Math.round(wait / 1000)}s (attempt ${attempt + 1}/${maxAttempt})`);
+      const wait = kind === 'access_rejected'
+        ? 80 + attempt * 120
+        : baseDelay * Math.pow(2, attempt) + Math.random() * 1000;
+      console.log(`[retry] ${kind}, waiting ${kind === 'access_rejected' ? `${wait}ms` : `${Math.round(wait / 1000)}s`} (attempt ${attempt + 1}/${maxAttempt})`);
       await sleep(wait);
     }
   }

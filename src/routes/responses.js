@@ -14,6 +14,7 @@ const { normalizeTraeMessages } = require('../transform/request');
 const { createStreamHandler } = require('../transform/sse');
 const { sniffHead } = require('../lib/sse-sniff');
 const { logRequest } = require('../log/traffic');
+const debugTrace = require('../log/debug-trace');
 const pool = require('../credentials/pool');
 const sticky = require('../session/sticky');
 const { createLineFeeder } = require('../lib/sse-lines');
@@ -57,6 +58,7 @@ function sseWrite(res, event, data) {
 }
 
 router.post('/v1/responses', async (req, res) => {
+  debugTrace.traceClientIn(req, { handler: 'responses' });
   // 本端点仅实现 Trae 上游；WB Key / 虚拟模型调用时明确拒绝
   if (req.platform === 'workbuddy') {
     return res.status(400).json({

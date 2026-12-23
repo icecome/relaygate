@@ -18,6 +18,7 @@ const { isTruncatedFinish } = require('../transform/finish');
 const config = require('../config');
 const { exportAnthropic } = require('../transform/emitters');
 const { logRequest, rtkLogFields } = require('../log/traffic');
+const debugTrace = require('../log/debug-trace');
 const pool = require('../credentials/pool');
 const { createLineFeeder } = require('../lib/sse-lines');
 const { attachSseHeartbeat } = require('../lib/sse-heartbeat');
@@ -234,6 +235,7 @@ router.post('/v1/messages/count_tokens', (req, res) => {
 });
 
 router.post('/v1/messages', async (req, res) => {
+  debugTrace.traceClientIn(req, { handler: 'messages' });
   const norm = normalizeRequest(req, res);
   if (!norm) return;
   const { model, messages, system, max_tokens, tools, stream, thinking } = norm;

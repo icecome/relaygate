@@ -701,7 +701,7 @@ function record(id, kind, info = {}) {
     return;
   }
 
-  if (kind === 'network') return;
+  if (kind === 'network' || kind === 'access_rejected') return;
 
   // 模型级限流（6004 类）：只冷 (账号, 模型) 组合，不冷却整号。
   // 此前完全放行会让同一账号对同一模型被反复撞限；有恢复时刻用精确值，否则指数退避。

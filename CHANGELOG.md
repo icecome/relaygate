@@ -7,6 +7,23 @@
 
 ## Unreleased
 
+### Trae CN 请求头对齐官方 AHA 层（2026-12-23）
+
+- **现象**：Trae 渠道（mchost.guru 域）请求 `llm_utils_chat` 时，上游按假客户端特征处理，
+  部分请求返回 SSE error（如 `requests have exceeded the rate limit`）或 500。
+- **根因**：`x-ide-version-code` / `x-app-version-code` 曾取 `20260212`，那是 IDE/补全层
+  （`api/ide/v1/*`）domain config 的值；官方 Trae CN 走 AHA 层（`x-bridge-transport: aha`，
+  app_id `1030602`）上报 `app_version=20261217`，两个版本码均为 `20261217`。此外还缺了
+  官方每请求头（`traceparent`、`x-request-pin`、`x-requested-at(-ms)`）与 AHA 静态头，
+  多发了 `request-traffic-type`、`x-uid`、`X-Trae-Request-ID`。
+- **修法**：
+  - `src/lib/version-defaults.js` 的 `DEFAULT_IDE_VERSION_CODE` 改为 `20261217`。
+  - `src/lib/headers.js` 补齐 AHA 静态头与每请求时间/trace 头，移除官方不发的头。
+  - `scripts/probes/trae-cn-client-probe.js` 对比基准同步，输出 `status: MATCH`。
+  - 说明文档 `docs/05-incidents/trae-cn-version-header-2026-12-23.md`。
+- **测试**：`npm test` 全绿（`unit.test.js` 339，新增「llm_utils_chat 头对齐官方抓包」用例）。
+- **生效方式**：重启网关进程（端口 19900）。
+
 ### 账号轮换在客户端升级后静默失效（2026-12-14）
 
 - **现象**：WorkBuddy 更新到 5.13.x 后，账号轮换点了没反应。面板照常显示「已切换」，

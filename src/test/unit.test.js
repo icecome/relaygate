@@ -196,6 +196,14 @@ t('isRateLimitCode 识别数字与字符串码', () => {
   assert.strictEqual(isRateLimitCode(4005), false);
   assert.strictEqual(isRateLimitCode(null), false);
 });
+t('4011 是 access_rejected 不是 rate_limit：不记限流、不冷却', () => {
+  const { classifyError, isRateLimitCode } = require('../upstream/errors');
+  assert.strictEqual(isRateLimitCode(4011), false);
+  assert.strictEqual(isRateLimitCode('4011'), false);
+  const e = new Error('{"code":4011,"msg":"access_rejected [U002]"}');
+  e.upstreamCode = 4011;
+  assert.strictEqual(classifyError(e), 'access_rejected');
+});
 t('4001 模型配置问题归为 model 类', () => {
   const { isModelConfigError } = require('../upstream/errors');
   const e1 = new Error('model config is empty');
@@ -1764,24 +1772,63 @@ t('exchangeToken 不再因版本指纹函数缺失而 ReferenceError', async () 
 t('版本指纹取值：env 覆盖 > 真实客户端 manifest > 内置默认', () => {
   const vd = require('../lib/version-defaults');
   const headersLib = require('../lib/headers');
+  const clientMeta = require('../lib/client-meta');
+  // 隔离本机 .env 注入的 TRAE_CLIENT_DIR：此用例验证「manifest 不可用时的内置默认」，
+  // 不能依赖运行机是否装了真实 Trae 客户端（否则本机 .env 指向安装目录时会读到 3.4.42）。
+  const savedClientDir = process.env.TRAE_CLIENT_DIR;
   delete process.env.TRAE_APP_VERSION;
   delete process.env.TRAE_IDE_VERSION;
+  delete process.env.TRAE_IDE_VERSION_CODE;
+  delete process.env.TRAE_CLIENT_DIR;
+  clientMeta.resetClientMetaCache();
+  try {
+    const h = headersLib.buildCommonHeaders({
+      token: 't', userId: 'u', devices: { machineId: 'm', devDeviceId: 'd' }, _edition: 'cn',
+    });
+    assert.strictEqual(h['x-app-version'], vd.DEFAULT_IDE_VERSION_CN);
+    assert.strictEqual(h['x-ide-version'], vd.DEFAULT_IDE_VERSION_CN);
+    assert.strictEqual(h['x-app-version-code'], vd.DEFAULT_IDE_VERSION_CODE);
+    assert.ok(!/default/i.test(h['x-app-version']), 'x-app-version 不得回退为 default');
+    process.env.TRAE_APP_VERSION = '9.9.9';
+    try {
+      const h2 = headersLib.buildCommonHeaders({
+        token: 't', userId: 'u', devices: { machineId: 'm', devDeviceId: 'd' }, _edition: 'cn',
+      });
+      assert.strictEqual(h2['x-app-version'], '9.9.9', 'env 覆盖优先于内置默认');
+    } finally {
+      delete process.env.TRAE_APP_VERSION;
+    }
+  } finally {
+    if (savedClientDir === undefined) delete process.env.TRAE_CLIENT_DIR;
+    else process.env.TRAE_CLIENT_DIR = savedClientDir;
+    clientMeta.resetClientMetaCache();
+  }
+});
+
+t('llm_utils_chat 头对齐官方抓包（2026-12-23）：版本码 20261217、AHA 头齐全、多余头已移除', () => {
+  const headersLib = require('../lib/headers');
   delete process.env.TRAE_IDE_VERSION_CODE;
   const h = headersLib.buildCommonHeaders({
     token: 't', userId: 'u', devices: { machineId: 'm', devDeviceId: 'd' }, _edition: 'cn',
   });
-  assert.strictEqual(h['x-app-version'], vd.DEFAULT_IDE_VERSION_CN);
-  assert.strictEqual(h['x-ide-version'], vd.DEFAULT_IDE_VERSION_CN);
-  assert.strictEqual(h['x-app-version-code'], vd.DEFAULT_IDE_VERSION_CODE);
-  assert.ok(!/default/i.test(h['x-app-version']), 'x-app-version 不得回退为 default');
-  process.env.TRAE_APP_VERSION = '9.9.9';
-  try {
-    const h2 = headersLib.buildCommonHeaders({
-      token: 't', userId: 'u', devices: { machineId: 'm', devDeviceId: 'd' }, _edition: 'cn',
-    });
-    assert.strictEqual(h2['x-app-version'], '9.9.9', 'env 覆盖优先于内置默认');
-  } finally {
-    delete process.env.TRAE_APP_VERSION;
+  // 官方 AHA 层上报 app_version=20261217；20260212 只是 IDE 层 domain config 值
+  assert.strictEqual(h['x-ide-version-code'], '20261217');
+  assert.strictEqual(h['x-app-version-code'], '20261217');
+  for (const k of ['x-harness', 'x-agent-host-type', 'x-ahanet-timeout', 'x-bridge-transport',
+    'x-trae-exec-review-capability', 'x-neptune', 'traceparent']) {
+    assert.ok(k in h, `缺少官方公共头 ${k}`);
+  }
+  // 明文通道不发这两个头：上游见「x-request-pin + x-requested-at」同时存在就要求
+  // masticate 加密的 base64 body（实测发明文正文 = 400 base64 decode failed）。
+  for (const k of ['x-request-pin', 'x-requested-at']) {
+    assert.ok(!(k in h), `明文通道不应发送 ${k}，否则上游要求加密 body`);
+  }
+  assert.strictEqual(h['x-bridge-transport'], 'aha');
+  assert.strictEqual(h['x-harness'], '1');
+  assert.ok(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/.test(h.traceparent), 'traceparent 形状应为 W3C traceparent');
+  // 官方 llm_utils_chat 不发这三个头，带上会被当成代理特征
+  for (const k of ['request-traffic-type', 'x-uid', 'X-Trae-Request-ID']) {
+    assert.ok(!(k in h), `不应发送官方不用的头 ${k}`);
   }
 });
 
