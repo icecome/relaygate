@@ -15,11 +15,13 @@
   - 新增 `src/upstream/agent-v3.js`：请求体加密/解密、`solo_agent` 任务体构造（工具封装为 `client_<name>` MCP 工具与 `run_mcp` 代理）、上游 SSE（`thought` / `output` / `tool_call` / `turn_completion`）翻译为网关既有 `output`/`done` 事件。
   - `src/upstream/client.js`：`llmUtilsChat` 对 CN 账号默认改用 `create_agent_task`（非 CN 账号、WorkBuddy、`TRAE_UPSTREAM_CHAT_PATH` 覆盖、显式 `options.transport='llm_utils_chat'` 保持旧通道）；设 `TRAE_CHAT_TRANSPORT=llm_utils_chat` 或 `off` 可全局回退。
   - 非流式与流式（OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`、Responses）共用 `llmUtilsChat`，无需改调用方。
+  - **图片输入恢复**：`agent-v3` 不再拒绝本轮图片。按官方客户端链路先把图片上传到 Trae 资源服务（`POST /api/ide/v1/get_resource_upload_url` → PUT 到上传主机，带 `Authorization` / `Content-CRC32` / `X-Storage-U` → `POST /api/ide/v1/commit_resource_upload_result`）拿到 `image_id`，再随 `query` 与 `user_input.messages` 下发（`{type:'image',data:{image_id}}`）。单张 ≤ 5MB、单次最多 5 张；超出时保留最近 5 张，更早的图片在文本里以占位说明保留。网关每次请求都是无状态任务（不带上游 `history_id`），因此历史轮图片随每次请求一并重传，多轮追问仍能看到早前图片；同一账号内重试复用已上传的 `image_id`。
+  - Anthropic `/v1/messages` 与 OpenAI Responses `/v1/responses` 入口此前会把图片块转成纯文本（图片被静默丢弃），现已保留为图片块上行。
+  - 图片上传/校验失败归类为请求侧错误（`request`）：不重试、不切换候选、不冷却账号。
 - **限制与已知边界**：
-  - `agent-v3` 当前不支持本轮（最后一条 user 消息内）图片输入，本地返回 HTTP 400（`invalid_request_error`）提示回退，不发送上游；历史轮图片以文本占位保留。
   - Trae 通道的 `model=auto` 会映射到默认物理模型（默认 `deepseek-v4-flash`，可用环境变量 `TRAE_AGENT_V3_AUTO_MODEL` 覆盖，显式传 `options.config_name` 时优先），因为上游 `solo_agent` 名册没有字面量 `auto` 的 `config_name`（直接传会报 `4001 config item is empty for config opt`）。
   - 流式上游错误（`event: error`）后不再补发 `done` 结束帧（`src/transform/sse.js`、`src/routes/openai.js`），避免错误被「假成功」吞掉。
-- **测试与验证**：新增 `src/test/agent-v3.test.js`（纳入 `npm test`）；对真实 Trae CN 上游实测 `deepseek-v4-flash`、`deepseek-v4-flash-official`、`glm-5.3-flash` 经加密 `create_agent_task` 均返回 200 且回复正确。
+- **测试与验证**：新增 `src/test/agent-v3.test.js`（纳入 `npm test`）；对真实 Trae CN 上游实测 `deepseek-v4-flash`、`deepseek-v4-flash-official`、`glm-5.3-flash` 经加密 `create_agent_task` 均返回 200 且回复正确；`src/test/agent-v3.test.js` 覆盖图片上传协议、`query` 形状、历史图重传与 5 张上限，`src/test/protocol.test.js` 覆盖 Anthropic / Responses 入口的图片块保留；真机脚本 `scripts/probes/trae-image-upload-probe.js` 实测上传纯色 PNG 后模型正确回答颜色。
 
 ### 模型列表平台隔离、密钥权限与毒探活自愈（2026-12-25）
 
