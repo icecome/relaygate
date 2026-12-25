@@ -69,6 +69,8 @@ function markOk(virtualId, candidateId, durationMs) {
 
 function markFail(virtualId, candidateId, kind, err, cooldownMs) {
   const e = entry(virtualId, candidateId);
+  // 请求侧错误（agent-v3 图片校验/上传失败）不是候选故障，不计失败次数也不冷却。
+  if (kind === 'request') return { cooledForMs: 0 };
   e.fail += 1;
   e.lastError = (err && err.message) ? String(err.message).slice(0, 200) : String(kind || 'error');
   e.lastStatus = err && err.status != null ? err.status : null;

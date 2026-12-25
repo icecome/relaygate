@@ -104,10 +104,13 @@ function isContextLengthError(err) {
 /**
  * 解析上游错误，返回分类标签。
  * @param {Error} err
- * @returns {'rate_limit'|'auth'|'network'|'5xx'|'quota'|'model'|'context_length'|'channel'|'account'|'other'}
+ * @returns {'rate_limit'|'auth'|'network'|'5xx'|'quota'|'model'|'context_length'|'channel'|'account'|'request'|'other'}
  */
 function classifyError(err) {
   if (!err) return 'other';
+  // agent-v3 图片上传/校验失败是请求侧问题（图太大、超数量、上传被拒），
+  // 与账号、模型健康度无关：不可重试、不换候选、不记账号错误。
+  if (err.name === 'AgentV3ImageError' || err.name === 'AgentV3UnsupportedImageError') return 'request';
   const msg = String(err.message || '');
   // 从消息体回填业务码（WorkBuddy 429 body: {"code":6004,...} 等）
   if (err.upstreamCode == null) {

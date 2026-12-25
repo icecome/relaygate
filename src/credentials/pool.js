@@ -701,7 +701,8 @@ function record(id, kind, info = {}) {
     return;
   }
 
-  if (kind === 'network' || kind === 'access_rejected') return;
+  // request：请求侧错误（如 agent-v3 图片校验/上传失败），账号本身健康，不记错误。
+  if (kind === 'network' || kind === 'access_rejected' || kind === 'request') return;
 
   // 模型级限流（6004 类）：只冷 (账号, 模型) 组合，不冷却整号。
   // 此前完全放行会让同一账号对同一模型被反复撞限；有恢复时刻用精确值，否则指数退避。
