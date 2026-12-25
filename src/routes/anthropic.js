@@ -44,6 +44,30 @@ function blockToText(block) {
   return '';
 }
 
+/**
+ * Anthropic 图片块 → OpenAI image_url 块（data URL 或原样 url）。
+ * 此前 anthropicToOpenAI 只取 text，图片块被静默丢弃，模型永远看不到图。
+ */
+function imageBlockToOpenAI(block) {
+  const src = block && block.source;
+  if (!src || typeof src !== 'object') return null;
+  if (src.type === 'base64' && typeof src.data === 'string' && src.data) {
+    const mime = src.media_type || 'image/png';
+    return { type: 'image_url', image_url: { url: `data:${mime};base64,${src.data}` } };
+  }
+  if (typeof src.url === 'string' && src.url) return { type: 'image_url', image_url: { url: src.url } };
+  return null;
+}
+
+/** 单个 Anthropic 非 tool_result 块 → OpenAI content part；无内容返回 null。 */
+function blockToOpenAIPart(block) {
+  if (typeof block === 'string') return block ? { type: 'text', text: block } : null;
+  if (!block || typeof block !== 'object') return null;
+  if (block.type === 'image') return imageBlockToOpenAI(block);
+  const text = blockToText(block);
+  return text ? { type: 'text', text } : null;
+}
+
 // Anthropic messages → OpenAI 风格，保留 tool_use / tool_result 原生结构
 function anthropicToOpenAI(messages) {
   const out = [];
@@ -79,11 +103,13 @@ function anthropicToOpenAI(messages) {
               ...(b.is_error === true ? { is_error: true } : {}),
             });
           } else {
-            out.push({ role: 'user', content: [{ type: 'text', text: blockToText(b) }] });
+            const part = blockToOpenAIPart(b);
+            if (part) out.push({ role: 'user', content: [part] });
           }
         }
       } else {
-        out.push({ role: 'user', content: blocks.map((b) => ({ type: 'text', text: blockToText(b) })).filter((b) => b.text) });
+        const parts = blocks.map(blockToOpenAIPart).filter(Boolean);
+        if (parts.length) out.push({ role: 'user', content: parts });
       }
     } else {
       out.push({ role: m.role, content: [{ type: 'text', text: blockToText(m.content) }] });

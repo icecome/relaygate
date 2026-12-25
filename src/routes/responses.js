@@ -38,11 +38,20 @@ function inputToMessages(body) {
       if (!item) continue;
       if (typeof item === 'string') {
         messages.push({ role: 'user', content: item });
+      } else if (item.type === 'message' && Array.isArray(item.content)) {
+        // 保留图片块（input_image 等），只把文本类块归一为 {type:'text'}；
+        // 此前整段 join 成字符串，input_image 被静默丢弃。
+        const parts = item.content.map((c) => {
+          if (typeof c === 'string') return c ? { type: 'text', text: c } : null;
+          if (!c || typeof c !== 'object') return null;
+          if (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text') {
+            return { type: 'text', text: c.text || '' };
+          }
+          return c;
+        }).filter(Boolean);
+        messages.push({ role: item.role || 'user', content: parts });
       } else if (item.role && item.content != null) {
         messages.push({ role: item.role, content: item.content });
-      } else if (item.type === 'message' && Array.isArray(item.content)) {
-        const text = item.content.map((c) => (typeof c === 'string' ? c : c.text || '')).join('');
-        messages.push({ role: item.role || 'user', content: text });
       }
     }
   }
