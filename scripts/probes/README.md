@@ -18,6 +18,7 @@
  * | `wb-growth-status.js` | 是（只读 GET） | 连登/补登卡/热力/旅行/签到日历巡检表，不扣卡 |
  * | `wb-streak-raw.js` | 是（只读 GET） | 打印 `/streak` 与 `/heatmap` 原始响应，排「假候选」用 |
  * | `wb-travel-status.js` | 是（只读 GET） | 旅行三态明细：出发/到达/服务器时刻、今日已派标记、可领奖励 |
+ * | `trae-image-upload-probe.js` | 是（真实 Trae CN 上游） | 上传纯色 PNG → 带 image_id 发 `create_agent_task`，确认模型读到图片内容；消耗一轮对话积分 |
  *
  * 约定：
  *   - 需要真实上游的探针都在文件头写明了「会消耗积分」；
