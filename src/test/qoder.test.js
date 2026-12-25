@@ -777,7 +777,7 @@ const modelAccess = require('../middleware/model-access');
 await t('isQoderOnlyModel：按实测可调用清单判定', () => {
   assert.strictEqual(modelAccess.isQoderOnlyModel('qmodel'), true);
   assert.strictEqual(modelAccess.isQoderOnlyModel('mmodel'), true);
-  assert.strictEqual(modelAccess.isQoderOnlyModel('auto'), true);
+  assert.strictEqual(modelAccess.isQoderOnlyModel('auto'), false, 'auto 是 Trae/网关默认模型名，不属于 Qoder 独有');
   assert.strictEqual(modelAccess.isQoderOnlyModel('qfmodel'), false, 'qfmodel 不可调用，不算 Qoder 模型');
   assert.strictEqual(modelAccess.isQoderOnlyModel('glm-5.3'), false, 'Trae 模型不受影响');
   assert.strictEqual(modelAccess.isQoderOnlyModel('wb/glm-5.3'), false, 'WB 模型不是 Qoder 模型');
@@ -808,6 +808,14 @@ await t('关键红线：Qoder 模型只能由通用密钥调用（平台密钥�
   assert.strictEqual(modelAccess.canUseModel('trae', 'doubao-1-6', trae).ok, true, 'trae 密钥调 Trae 模型仍放行');
   assert.strictEqual(modelAccess.canUseModel('workbuddy', 'glm-5.3', wb).ok, true, 'wb 密钥调 WB 模型仍放行');
   assert.strictEqual(modelAccess.canUseModel('trae', 'wb/glm-5.3', trae).ok, false, 'trae 密钥调 wb/ 前缀仍拒绝');
+  assert.strictEqual(modelAccess.canUseModel('trae', 'auto', trae).ok, true, 'trae 密钥调 auto 放行');
+  assert.strictEqual(modelAccess.canUseModel('workbuddy', 'auto', wb).ok, true, 'wb 密钥调 auto 放行');
+  const qoderResKey = { platform: 'all', resources: ['model:qoder/*'], scopes: ['models:invoke'] };
+  const traeResKey = { platform: 'all', resources: ['model:trae/*'], scopes: ['models:invoke'] };
+  assert.strictEqual(modelAccess.canUseModel('all', 'auto', qoderResKey, { platform: 'qoder' }).ok, true,
+    'Qoder 上下文下 auto 按 model:qoder/auto 校验资源');
+  assert.strictEqual(modelAccess.canUseModel('all', 'auto', traeResKey, { platform: 'qoder' }).ok, false,
+    '仅 model:trae/* 的收窄通用密钥不得借 auto 调 Qoder');
   assert.strictEqual(modelAccess.canUseModel('trae', 'glm-5.3', trae).ok, false, 'trae 密钥调 WB 独有模型仍拒绝');
   assert.strictEqual(modelAccess.canUseModel('workbuddy', 'glm-5.3', trae).ok, false,
     'trae 密钥不得调 WB 模型（资源 ACL 仍生效）');

@@ -441,7 +441,19 @@ router.post('/chat/completions', authenticate, keyRateLimit(), async (req, res) 
     return chatError(res, 400, 'messages is required', 'invalid_request_error');
   }
 
-  const access = canUseModel(req.platform, model, req.authKey || null);
+  // Qoder 端点只允许通用密钥（platform=all）：'auto' 与 Trae/WB 同名后不能再依赖
+  // isQoderOnlyModel 拦截平台密钥，这里显式收口端点准入。
+  if (req.platform !== 'all') {
+    const message = 'Qoder 端点仅允许通用密钥（platform=all）调用。';
+    logRequest({
+      endpoint: '/v1/qoder/chat/completions', method: 'POST', model,
+      account: null, status: 403, toolCalls: 0, toolsIn: reqTools ? reqTools.length : 0,
+      durationMs: 0, error: message, platform: 'qoder',
+    });
+    return chatError(res, 403, message, 'MODEL_ACCESS_DENIED');
+  }
+
+  const access = canUseModel(req.platform, model, req.authKey || null, { platform: 'qoder' });
   if (!access.ok) {
     logRequest({
       endpoint: '/v1/qoder/chat/completions', method: 'POST', model,

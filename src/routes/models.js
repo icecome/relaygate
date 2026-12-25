@@ -27,13 +27,15 @@ function wantCustom(req) {
 async function listModels(req, res) {
   const view = String(req.query.availability || 'default');
   const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
-  // 平台过滤：转发 Key 按绑定平台；管理 Key 可用 ?platform=；缺省管理面返回全部。
-  //
-  // 显式 ?platform= 优先于 Key 绑定平台：通用密钥（platform=all）带
-  // ?platform=workbuddy 时，此前 req.platform='all' 会让查询参数被静默忽略，
-  // 结果返回「全部」而非请求的那个平台。qoder 也走同一条路。
+  // 平台过滤：绑定平台的访问密钥（trae|workbuddy）强制只看本平台，?platform= 不可越界；
+  // 通用密钥（platform=all）与管理密钥可用 ?platform= 指定平台（含 all），缺省返回全部。
+  const VALID_QUERY_PLATFORMS = new Set(['trae', 'workbuddy', 'qoder', 'raccoon', 'all']);
+  const boundPlatform = req.keyKind !== 'login' && (req.platform === 'trae' || req.platform === 'workbuddy')
+    ? req.platform
+    : null;
   const queryPlatform = String(req.query.platform || '').toLowerCase();
-  const platformFilter = queryPlatform || req.platform || null;
+  const requestedPlatform = VALID_QUERY_PLATFORMS.has(queryPlatform) ? queryPlatform : '';
+  const platformFilter = boundPlatform || requestedPlatform || req.platform || null;
   try {
     const cat = await catalog.listWithStatus({ force: refresh, includeCustom: wantCustom(req) });
     let rows = cat.models;
@@ -141,6 +143,8 @@ async function listModels(req, res) {
     } else if (platformFilter === 'qoder') {
       // Qoder 无前缀：端点本身就是 /v1/qoder/chat/completions
       data = qoderList;
+    } else if (platformFilter === 'raccoon') {
+      data = raccoonList;
     } else {
       data = list
         .concat(wbList.map((m) => ({ ...m, id: 'wb/' + m.id, display_name: 'wb/' + m.id })))
@@ -199,12 +203,15 @@ async function listModels(req, res) {
            * 本平台候选」过滤。通用密钥不筛。
            */
           .filter((vm) => {
-            if (isAdminView || isUniversal) return true;
-            const keyPlatform = String(req.platform || '');
-            if (!keyPlatform) return true;
+            // platformFilter 已合并「绑定平台 + 合法 ?platform=」：显式平台视图下
+            // 只保留在该平台有候选的虚拟模型（通用密钥带 ?platform=workbuddy 也适用）。
+            const scopePlatform = platformFilter && platformFilter !== 'all'
+              ? platformFilter
+              : (isAdminView || isUniversal ? '' : String(req.platform || ''));
+            if (!scopePlatform) return true;
             const cands = Array.isArray(vm.candidates) ? vm.candidates : [];
             return cands.some((c) => c && c.enabled !== false
-              && providerAllowedForKey(mrStore.getProvider(c.provider), keyPlatform));
+              && providerAllowedForKey(mrStore.getProvider(c.provider), scopePlatform));
           })
           .map((vm) => ({
             id: vm.id,

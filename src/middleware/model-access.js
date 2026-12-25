@@ -58,6 +58,9 @@ function isQoderOnlyModel(model) {
   try {
     const qoderChat = require('../qoder/chat');
     const lower = String(model || '').toLowerCase().trim();
+    // 'auto' 是网关缺省模型名（openai.js 默认 model='auto'），Trae/WB 同样使用，
+    // 不属于 Qoder 独有；Qoder 端点自身的平台准入由 routes/qoder.js 显式把守。
+    if (!lower || lower === 'auto') return false;
     return qoderChat.CALLABLE_INTL_MODELS.includes(lower);
   } catch {
     return false;
@@ -126,7 +129,7 @@ function platformOfModel(model) {
  * 虚拟模型不在这里整单拒绝：平台密钥只调度本平台候选，通用密钥走全部候选
  * （与「平台密钥调本平台模型、通用密钥调所有模型」一致）。
  */
-function canUseModel(keyPlatform, model, authKey = null) {
+function canUseModel(keyPlatform, model, authKey = null, meta = null) {
   const raw = String(model == null ? '' : model);
   const platform = keyPlatform || 'trae';
 
@@ -180,9 +183,10 @@ function canUseModel(keyPlatform, model, authKey = null) {
   if (platform === 'all' || platform === 'universal') {
     if (authKey && Array.isArray(authKey.resources) && authKey.resources.length) {
       const { canInvokeModel } = require('../auth/scope');
-      // Qoder / Raccoon 模型走各自独立的资源前缀，不能归到 trae/workbuddy 前缀下
-      const meta = { platform: platformOfModel(raw) };
-      const chk = canInvokeModel(authKey, raw, meta);
+      // Qoder / Raccoon 模型走各自独立的资源前缀，不能归到 trae/workbuddy 前缀下；
+      // 调用方显式指定 meta.platform（如 Qoder 端点的 auto）时以调用方上下文为准。
+      const resMeta = { platform: (meta && meta.platform) || platformOfModel(raw) };
+      const chk = canInvokeModel(authKey, raw, resMeta);
       if (!chk.ok) {
         return { ok: false, message: `access denied: ${chk.reason || 'resource_denied'}`, reason: chk.reason };
       }

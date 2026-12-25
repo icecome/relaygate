@@ -211,8 +211,23 @@ async function loadCatalog({ force = false } = {}) {
 
   inflight = (async () => {
     try {
-      const detail = await getModelDetailParam('chat_v3');
-      const models = pickFromList(detail && detail.config_info_list);
+      // chat_v3 与 solo_agent 两份名册都取：新版本客户端走 agent-v3（solo_agent），
+      // 只取 chat_v3 会让只服务 solo_agent 的模型被归属表判成「Trae 不服务」。
+      const results = await Promise.allSettled([
+        getModelDetailParam('chat_v3'),
+        getModelDetailParam('solo_agent'),
+      ]);
+      const lists = [];
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value && Array.isArray(r.value.config_info_list)) {
+          lists.push(...r.value.config_info_list);
+        }
+      }
+      if (!lists.length) {
+        const firstRejected = results.find((r) => r.status === 'rejected');
+        throw (firstRejected && firstRejected.reason) || new Error('upstream catalog empty');
+      }
+      const models = pickFromList(lists);
       if (!models.length) throw new Error('upstream catalog empty');
       cache = {
         at: Date.now(),
@@ -228,7 +243,7 @@ async function loadCatalog({ force = false } = {}) {
       // 这些名字判成「Trae 不服务」，进而被 WB 独占判定误拒。
       // 工具配置（summary/title_generation 等）与 custom_model_* 占位不记录。
       try {
-        const allNames = (detail && detail.config_info_list || [])
+        const allNames = (lists || [])
           .map((c) => c && c.config_name)
           .filter((n) => n && !isHiddenConfigName(n))
           .map(String);

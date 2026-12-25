@@ -216,6 +216,9 @@ function isPoolUnavailableError(err) {
  */
 function isModelConfigError(err) {
   if (!err) return false;
+  // 请求信封字段绑定失败（如 app_version_code 类型不符）也是 HTTP 400 / code=4001，
+  // 但含义是「网关请求报文与上游 schema 不匹配」，与模型是否存在无关。
+  if (isRequestBindingError(err)) return false;
   const code = Number(err.upstreamCode);
   if (WB_MODEL_UNAVAILABLE_CODES.includes(code)) return true;
   if (code === CODE_MODEL_UNAVAILABLE || err.status === CODE_MODEL_UNAVAILABLE) return true;
@@ -223,6 +226,18 @@ function isModelConfigError(err) {
   return /model config is empty/i.test(msg)
     || /service info not found/i.test(msg)
     || /Backend \[[^\]]*\] is not supported/i.test(msg);
+}
+
+/**
+ * 是否为请求信封绑定错误（binding: expr_path=... / parameter type does not match binding data）。
+ * 这类 4001 由网关参数校验层返回，同一次报文问题会影响所有模型，绝不能记成「模型不可用」。
+ */
+function isRequestBindingError(err) {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return /expr_path\s*=/i.test(msg)
+    || /parameter type does not match binding data/i.test(msg)
+    || /bad request:\s*binding:/i.test(msg);
 }
 
 /** 是否为套餐额度耗尽（planLimit）。 */
@@ -425,6 +440,7 @@ module.exports = {
   retryWithBackoff,
   isRateLimitCode,
   isModelConfigError,
+  isRequestBindingError,
   isPlanLimitError,
   isModelRateLimitError,
   isPoolUnavailableError,

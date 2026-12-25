@@ -139,8 +139,20 @@ function recordProbe(id, ok, meta = {}) {
   const key = normalizeId(id);
   if (!key) return { ok: false, reason: 'empty' };
   const platform = meta.platform === 'workbuddy' ? 'workbuddy' : 'trae';
+  // 请求信封绑定失败与池空都不是「这个平台不服务该模型」的证据，拒绝落盘。
+  if (!ok && meta.note) {
+    const { isRequestBindingError, isPoolUnavailableError } = require('../upstream/errors');
+    const noteErr = { message: String(meta.note) };
+    if (isRequestBindingError(noteErr) || isPoolUnavailableError(noteErr)) {
+      return { ok: false, reason: 'not_model_evidence' };
+    }
+  }
   const s = loadState();
-  s.probes[key] = {
+  // 按平台分槽存储：WB 探活与 Trae 探活同名模型互不覆盖。
+  if (s.probes[key] && (!s.probes[key].platform || s.probes[key].platform === platform)) {
+    delete s.probes[key]; // 迁移同平台旧版裸 key 记录
+  }
+  s.probes[`${platform}:${key}`] = {
     at: Date.now(),
     ok: !!ok,
     platform,
@@ -150,20 +162,51 @@ function recordProbe(id, ok, meta = {}) {
   return { ok: true };
 }
 
-/** 取某 id 的最新实测结论（含是否过期）。 */
-function probeOf(id) {
-  const s = loadState();
-  const p = s.probes[normalizeId(id)];
-  if (!p) return null;
+function isValidProbeEntry(p) {
+  if (!p || typeof p !== 'object') return false;
+  if (!p.ok && p.note) {
+    try {
+      const { isRequestBindingError, isPoolUnavailableError } = require('../upstream/errors');
+      const noteErr = { message: String(p.note) };
+      if (isRequestBindingError(noteErr) || isPoolUnavailableError(noteErr)) return false;
+    } catch { /* ignore */ }
+  }
+  return true;
+}
+
+function decorateProbe(p) {
   return { ...p, ageMs: Date.now() - (p.at || 0), stale: Date.now() - (p.at || 0) > PROBE_MAX_AGE_MS };
+}
+
+/** 取某 id 的实测结论（含是否过期）；指定 platform 时只读该平台证据（兼容旧裸 key 文件）。 */
+function probeOf(id, platform) {
+  const s = loadState();
+  const key = normalizeId(id);
+  if (!key) return null;
+  const decorateValid = (p) => (isValidProbeEntry(p) ? decorateProbe(p) : null);
+  if (platform === 'trae' || platform === 'workbuddy') {
+    const scoped = decorateValid(s.probes[`${platform}:${key}`]);
+    if (scoped) return scoped;
+    const legacy = s.probes[key];
+    if (legacy && (!legacy.platform || legacy.platform === platform)) return decorateValid(legacy);
+    return null;
+  }
+  const candidates = [
+    s.probes[`trae:${key}`],
+    s.probes[`workbuddy:${key}`],
+    s.probes[key],
+  ].filter(isValidProbeEntry);
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => (b.at || 0) - (a.at || 0));
+  return decorateProbe(candidates[0]);
 }
 
 /** Trae 侧实测明确失败（未过期）——「这个模型 Trae 确实没有」的强证据。
  * 不参与 isWorkBuddyExclusive 的判定（那里只看正向证据的缺失），
  * 但用于诊断视图与脚本输出，说明「为什么判成 WB 独有」。 */
 function traeConfirmedAbsent(id) {
-  const p = probeOf(id);
-  return !!p && !p.ok && p.platform === 'trae' && !p.stale;
+  const p = probeOf(id, 'trae');
+  return !!p && !p.ok && !p.stale;
 }
 
 /** Trae 侧静态事实源（model-config 登记表）。只作**弱证据**：它含上游已不服务的
@@ -239,8 +282,8 @@ function traeServes(model) {
   if (!id) return false;
   if (id === 'auto') return true; // 网关本地语义（inline_chat 通道）
   // 1) 实测结论优先：它是最新的事实，且能推翻过期登记表
-  const p = probeOf(id);
-  if (p && !p.stale && p.platform === 'trae') return !!p.ok;
+  const p = probeOf(id, 'trae');
+  if (p && !p.stale) return !!p.ok;
   // 2) 上游目录快照
   if (idsOf('trae').includes(id)) return true;
   // 3) 本地登记表
@@ -253,8 +296,8 @@ function traeServes(model) {
 function workBuddyServes(model) {
   const id = normalizeId(model);
   if (!id) return false;
-  const p = probeOf(id);
-  if (p && !p.stale && p.platform === 'workbuddy') return !!p.ok;
+  const p = probeOf(id, 'workbuddy');
+  if (p && !p.stale) return !!p.ok;
   if (idsOf('workbuddy').includes(id)) return true;
   if (wbStaticIds().includes(id)) return true;
   return false;

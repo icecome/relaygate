@@ -332,6 +332,76 @@ async function run() {
   check('R2 通用密钥 hy3 分派给 workbuddy', require('../middleware/model-access').platformOfModel('hy3') === 'workbuddy', '');
   check('R2 @max 档位后缀不改变归属', ownership.isWorkBuddyExclusive('glm-5.3@max') === false && ownership.ownerPlatformOf('step-5-preview@max') === 'trae', JSON.stringify(ownership.explain('glm-5.3@max')));
   apiKeys.deleteKey(traeKeyForR2.id);
+
+  // ── /v1/models 平台隔离与 ?platform= 边界 ──
+  const traePlatKey = apiKeys.createKey({ label: 'sec-plat-trae', kind: 'access', platform: 'trae' });
+  const wbPlatKey = apiKeys.createKey({ label: 'sec-plat-wb', kind: 'access', platform: 'workbuddy' });
+  const allPlatKey = apiKeys.createKey({ label: 'sec-plat-all', kind: 'access', platform: 'all' });
+  try {
+    const parseList = (r) => { try { return JSON.parse(r.body); } catch { return null; } };
+    r = await req('GET', '/v1/models', { token: traePlatKey.key, limit: 500000 });
+    let j = parseList(r);
+    check('PLAT-1 trae 密钥 /v1/models 返回 platform=trae 且全为 Trae/自定义模型',
+      r.status === 200 && j && j.platform === 'trae' && Array.isArray(j.data)
+      && j.data.every((m) => m.virtual || m.owned_by === 'trae' || m.owned_by === 'user')
+      && j.data.every((m) => !String(m.id).startsWith('wb/')),
+      r.body.slice(0, 200));
+
+    r = await req('GET', '/v1/models?platform=workbuddy', { token: traePlatKey.key, limit: 500000 });
+    j = parseList(r);
+    check('PLAT-2 trae 密钥带 ?platform=workbuddy 不得越界（仍只回 trae）',
+      r.status === 200 && j && j.platform === 'trae'
+      && j.data.every((m) => m.virtual || m.owned_by === 'trae' || m.owned_by === 'user'),
+      r.body.slice(0, 200));
+
+    r = await req('GET', '/v1/models?platform=garbage', { token: traePlatKey.key, limit: 500000 });
+    j = parseList(r);
+    check('PLAT-3 trae 密钥带非法 ?platform=garbage 不得回退成全量混合列表',
+      r.status === 200 && j && j.platform === 'trae'
+      && j.data.every((m) => m.virtual || m.owned_by === 'trae' || m.owned_by === 'user'),
+      r.body.slice(0, 200));
+
+    r = await req('GET', '/v1/models?platform=trae', { token: wbPlatKey.key, limit: 500000 });
+    j = parseList(r);
+    check('PLAT-4 wb 密钥带 ?platform=trae 仍只回 workbuddy 模型',
+      r.status === 200 && j && j.platform === 'workbuddy'
+      && j.data.every((m) => m.virtual || m.owned_by === 'workbuddy'),
+      r.body.slice(0, 200));
+
+    r = await req('GET', '/v1/models?platform=workbuddy', { token: allPlatKey.key, limit: 500000 });
+    j = parseList(r);
+    check('PLAT-5 通用密钥 ?platform=workbuddy 生效且虚拟模型不混入纯 Trae 虚拟模型',
+      r.status === 200 && j && j.platform === 'workbuddy'
+      && j.data.every((m) => m.virtual || m.owned_by === 'workbuddy'),
+      r.body.slice(0, 200));
+
+    // Qoder 端点显式准入：平台密钥不得用非 Qoder 名单模型（如 doubao-1-6）或 auto 绕过
+    r = await req('POST', '/v1/qoder/chat/completions', {
+      token: traePlatKey.key, ctype: 'application/json', limit: 2000,
+      body: { model: 'doubao-1-6', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    check('PLAT-6 trae 密钥调 Qoder 端点非 Qoder 模型仍 403 MODEL_ACCESS_DENIED',
+      r.status === 403 && r.body.includes('MODEL_ACCESS_DENIED'), `-> ${r.status} ${r.body.slice(0, 120)}`);
+
+    r = await req('POST', '/v1/qoder/chat/completions', {
+      token: wbPlatKey.key, ctype: 'application/json', limit: 2000,
+      body: { model: 'auto', messages: [{ role: 'user', content: 'hi' }] },
+    });
+    check('PLAT-7 wb 密钥调 Qoder 端点 auto 仍 403 MODEL_ACCESS_DENIED',
+      r.status === 403 && r.body.includes('MODEL_ACCESS_DENIED'), `-> ${r.status} ${r.body.slice(0, 120)}`);
+
+    // /v1/chat/completions 的 auto 不再被当成 Qoder 模型整单 403
+    r = await req('POST', '/v1/chat/completions', {
+      token: traePlatKey.key, ctype: 'application/json', limit: 2000,
+      body: { model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: false },
+    });
+    check('PLAT-8 /v1/chat/completions 的 model=auto 不再因 Qoder 误判返回 403',
+      r.status !== 403, `-> ${r.status} ${r.body.slice(0, 120)}`);
+  } finally {
+    apiKeys.deleteKey(traePlatKey.id);
+    apiKeys.deleteKey(wbPlatKey.id);
+    apiKeys.deleteKey(allPlatKey.id);
+  }
 }
 
 // app.listen 在 require 时已发起，等端口就绪后再断言

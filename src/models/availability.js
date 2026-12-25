@@ -68,6 +68,18 @@ function load() {
     }
   } catch { /* ignore */ }
   if (!cache || typeof cache !== 'object') cache = {};
+  // 自愈：请求信封绑定错误（4001 binding expr_path）不是模型下线结论，清掉历史误写
+  try {
+    const { isRequestBindingError } = require('../upstream/errors');
+    let healed = 0;
+    for (const [k, v] of Object.entries(cache)) {
+      if (v && v.status === 'unavailable' && isRequestBindingError({ message: v.reason })) {
+        delete cache[k];
+        healed += 1;
+      }
+    }
+    if (healed) save();
+  } catch { /* ignore */ }
   // 首次载入后执行一次性清理；失败不阻断可用性读取
   try { repairOnce(); } catch { /* ignore */ }
   return cache;
@@ -127,6 +139,10 @@ function markUsable(model) {
 function markUnavailable(model, reason, opts = {}) {
   const key = String(model || '').toLowerCase();
   if (!key || key === 'auto') return;
+  try {
+    const { isRequestBindingError } = require('../upstream/errors');
+    if (isRequestBindingError({ message: String(reason || '') })) return;
+  } catch { /* ignore */ }
   const ttl = Number(opts && opts.ttlMs) > 0 ? Number(opts.ttlMs) : TTL_MS;
   const c = load();
   c[key] = {

@@ -215,6 +215,76 @@ t('4001 模型配置问题归为 model 类', () => {
   const e3 = new Error('upstream error: model config is empty');
   assert.strictEqual(isModelConfigError(e3), true);
 });
+t('4001 请求信封绑定错误不算模型配置问题、不污染可用性/归属证据', () => {
+  const { isModelConfigError, isRequestBindingError } = require('../upstream/errors');
+  const bindingMsg = '/api/agent/v3/llm_utils_chat failed: 400 {"code":4001,"message":"bad request: binding: expr_path=app_version_code, cause=parameter type does not match binding data"}';
+  const eb = new Error(bindingMsg);
+  eb.status = 400;
+  assert.strictEqual(isRequestBindingError(eb), true);
+  assert.strictEqual(isModelConfigError(eb), false, 'binding 4001 不得判成模型配置错误');
+  assert.notStrictEqual(classifyError(eb), 'model', 'classifyError 不得归为 model（避免换候选风暴与可用性误标）');
+  const withCode = new Error(bindingMsg);
+  withCode.upstreamCode = 4001;
+  assert.strictEqual(isModelConfigError(withCode), false, 'upstreamCode=4001 也不得覆盖 binding 语义');
+
+  const availability = require('../models/availability');
+  availability.markUnavailable('unit-binding-model', bindingMsg);
+  assert.notStrictEqual(availability.statusOf('unit-binding-model'), 'unavailable', 'markUnavailable 拒写 binding 错误');
+
+  const ownership = require('../models/platform-ownership');
+  ownership._resetForTest();
+  const WS = process.env.WORKSPACE_DIR || 'output';
+  const file = require('path').join(WS, '.trae-api', 'model-ownership.json');
+  const fsMod = require('fs');
+  const backup = fsMod.existsSync(file) ? fsMod.readFileSync(file, 'utf-8') : null;
+  try {
+    fsMod.mkdirSync(require('path').dirname(file), { recursive: true });
+    fsMod.writeFileSync(file, JSON.stringify({
+      version: 2,
+      trae: { at: Date.now(), ids: ['deepseek-v4-flash'], source: 'test' },
+      workbuddy: { at: Date.now(), ids: ['deepseek-v4-flash'], source: 'test' },
+      probes: {
+        'deepseek-v4-flash': { at: Date.now(), ok: false, platform: 'trae', note: bindingMsg },
+      },
+    }));
+    ownership._resetForTest();
+    assert.strictEqual(ownership.traeServes('deepseek-v4-flash'), true, '历史 binding 毒 probe 不得压过 Trae 目录证据');
+    assert.strictEqual(ownership.isWorkBuddyExclusive('deepseek-v4-flash'), false);
+    const rec = ownership.recordProbe('deepseek-v4-flash', false, { platform: 'trae', note: bindingMsg });
+    assert.strictEqual(rec.ok, false, 'recordProbe 拒写 binding 负证据');
+    assert.strictEqual(ownership.traeConfirmedAbsent('deepseek-v4-flash'), false);
+  } finally {
+    if (backup != null) fsMod.writeFileSync(file, backup);
+    else try { fsMod.unlinkSync(file); } catch { /* ignore */ }
+    ownership._resetForTest();
+  }
+});
+t('platform-ownership 双平台探活证据分槽存储互不覆盖', () => {
+  const ownership = require('../models/platform-ownership');
+  ownership._resetForTest();
+  const WS = process.env.WORKSPACE_DIR || 'output';
+  const file = require('path').join(WS, '.trae-api', 'model-ownership.json');
+  const fsMod = require('fs');
+  const backup = fsMod.existsSync(file) ? fsMod.readFileSync(file, 'utf-8') : null;
+  try {
+    fsMod.mkdirSync(require('path').dirname(file), { recursive: true });
+    fsMod.writeFileSync(file, JSON.stringify({ version: 2, trae: { at: Date.now(), ids: [] }, workbuddy: { at: Date.now(), ids: [] }, probes: {} }));
+    ownership._resetForTest();
+    assert.strictEqual(ownership.recordProbe('cross-slot-model', true, { platform: 'workbuddy' }).ok, true);
+    assert.strictEqual(ownership.recordProbe('cross-slot-model', false, { platform: 'trae', note: "We're sorry, the param is invalid." }).ok, true);
+    assert.strictEqual(ownership.workBuddyServes('cross-slot-model'), true, 'Trae 失败证据不得抹掉 WB 成功证据');
+    assert.strictEqual(ownership.traeServes('cross-slot-model'), false, 'WB 成功证据不得掩盖 Trae 失败证据');
+    assert.strictEqual(ownership.isWorkBuddyExclusive('cross-slot-model'), true);
+
+    ownership.recordProbe('cross-slot-model', true, { platform: 'trae' });
+    assert.strictEqual(ownership.traeServes('cross-slot-model'), true, 'Trae 后续成功覆盖本平台旧失败');
+    assert.strictEqual(ownership.workBuddyServes('cross-slot-model'), true, 'Trae 成功不影响 WB 既有结论');
+  } finally {
+    if (backup != null) fsMod.writeFileSync(file, backup);
+    else try { fsMod.unlinkSync(file); } catch { /* ignore */ }
+    ownership._resetForTest();
+  }
+});
 t('isPoolUnavailableError：池空两种形态都识别（2026-11-13 事故回归）', () => {
   const { isPoolUnavailableError } = require('../upstream/errors');
   // 形态一：pool 自造的合成错误（带 code 标记）
@@ -256,9 +326,16 @@ t('池空探活结论不得写成 WB 独占（deepseek-v4.1-flash 事故回归�
       },
     }));
     ownership._resetForTest();
-    assert.strictEqual(ownership.traeServes('deepseek-v4.1-flash'), false, '事故现场复现：probe 失败压过目录证据');
-    assert.strictEqual(ownership.isWorkBuddyExclusive('deepseek-v4.1-flash'), true, '事故现场复现：被误判 WB 独占');
-    // 修复动作（数据侧）：清掉毒 probe 后目录证据接管 → 恢复两平台同名
+    // 读取层免疫：文件里残留的池空毒 probe 直接视为无效，不再压过目录证据
+    assert.strictEqual(ownership.traeServes('deepseek-v4.1-flash'), true, '池空毒 probe 不得压过目录证据');
+    assert.strictEqual(ownership.isWorkBuddyExclusive('deepseek-v4.1-flash'), false, '池空毒 probe 不得造成 WB 独占误判');
+    // 写入层免疫：recordProbe 拒绝把池空结论写成模型探活证据
+    ownership.recordProbe('deepseek-v4.1-flash', false, { platform: 'trae', note: 'No account available in pool (all accounts throttled or cooling)' });
+    assert.strictEqual(ownership.traeServes('deepseek-v4.1-flash'), true, 'recordProbe 不得写入池空负证据');
+    // 真实的模型级失败结论仍然生效
+    ownership.recordProbe('deepseek-v4.1-flash', false, { platform: 'trae', note: 'the model is unknown' });
+    assert.strictEqual(ownership.traeServes('deepseek-v4.1-flash'), false, '真实模型不存在结论仍压过目录');
+    // 正向实测结论覆盖负向结论 → 恢复两平台同名
     ownership.recordProbe('deepseek-v4.1-flash', true, { platform: 'trae' });
     assert.strictEqual(ownership.traeServes('deepseek-v4.1-flash'), true);
     assert.strictEqual(ownership.isWorkBuddyExclusive('deepseek-v4.1-flash'), false, '修复后不再误判独占');
