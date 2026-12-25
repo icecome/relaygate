@@ -143,6 +143,209 @@ async function readAll(stream) {
     assert.ok(out.prompt.includes('历史图片'));
   });
 
+  await t('uploadImages：申请地址 → PUT（CRC32/Authorization/X-Storage-U）→ commit，返回 override_resource_id', async () => {
+    const png = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.writeUInt32BE(2, 16);
+    png.writeUInt32BE(3, 20);
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    const calls = [];
+    const fakeFetch = async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+        return new Response(JSON.stringify({
+          data: {
+            upload_hosts: ['upload.example'],
+            store_infos: [{ store_uri: 'tos/abc', override_resource_id: 'img_override', auth: 'UPLOAD-AUTH' }],
+            session_key: 'sess-1',
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('https://upload.example/')) return new Response('', { status: 200 });
+      if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) return new Response('{"code":0}', { status: 200 });
+      throw new Error('unexpected ' + url);
+    };
+    const ids = await agentV3.uploadImages([dataUrl], { userId: 'u-1', token: 't' }, {
+      fetch: fakeFetch, apiHost: 'https://mock.invalid', headers: { Authorization: 'Cloud-IDE-JWT t' },
+    });
+    assert.deepStrictEqual(ids, ['img_override']);
+    const prep = JSON.parse(calls[0].init.body);
+    assert.strictEqual(prep.biz_type, 'image');
+    assert.match(prep.targets[0], /^[0-9a-f]{32}_2x3\.trae$/);
+    assert.deepStrictEqual(prep.scale_param, { width: 2, height: 3 });
+    assert.strictEqual(calls[1].url, 'https://upload.example/tos/abc');
+    assert.strictEqual(calls[1].init.method, 'PUT');
+    assert.match(calls[1].init.headers['Content-CRC32'], /^[0-9a-f]{8}$/);
+    assert.strictEqual(calls[1].init.headers.Authorization, 'UPLOAD-AUTH');
+    assert.strictEqual(calls[1].init.headers['X-Storage-U'], 'u-1');
+    const commit = JSON.parse(calls[2].init.body);
+    assert.deepStrictEqual(commit.oids, ['tos/abc']);
+    assert.deepStrictEqual(commit.success_oids, ['tos/abc']);
+    assert.strictEqual(commit.session_key, 'sess-1');
+    assert.strictEqual(commit.biz_type, 'image');
+  });
+
+  await t('buildAgentV3TaskBody：imageIds 进入 query 与 user_input.messages，prompt 不再抛图片错', () => {
+    const authInfo = { userId: 'u-1', token: 'tok', devices: { deviceId: 'dev-1' } };
+    const { body } = agentV3.buildAgentV3TaskBody([
+      { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }] },
+    ], 'glm-5.3-flash', { imageIds: ['img_1', 'img_2'] }, authInfo);
+    const items = JSON.parse(body.query);
+    assert.strictEqual(items[0].type, 'text');
+    assert.ok(items[0].data.content.includes('看图'));
+    assert.deepStrictEqual(items.slice(1), [
+      { type: 'image', data: { image_id: 'img_1' } },
+      { type: 'image', data: { image_id: 'img_2' } },
+    ]);
+    assert.deepStrictEqual(body.user_input.messages.slice(1), [
+      { type: 'image', image_id: 'img_1' },
+      { type: 'image', image_id: 'img_2' },
+    ]);
+  });
+
+  await t('llmUtilsChat：当前轮图片先上传再随 query 下发 image_id', async () => {
+    const origEnsure = authStub.ensureAuth;
+    const origHeaders = authStub.headersFor;
+    const origHost = authStub.getApiHost;
+    const origFetch = global.fetch;
+    const calls = [];
+    authStub.ensureAuth = async () => ({ id: 'a1', token: 'tok', userId: 'u1', edition: 'cn', _edition: 'cn', devices: { deviceId: 'd1' } });
+    authStub.headersFor = () => ({ 'Content-Type': 'application/json', Authorization: 'Cloud-IDE-JWT tok' });
+    authStub.getApiHost = () => 'https://mock.invalid';
+    const png = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.writeUInt32BE(2, 16);
+    png.writeUInt32BE(3, 20);
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    global.fetch = async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+        return new Response(JSON.stringify({
+          data: {
+            upload_hosts: ['upload.example'],
+            store_infos: [{ store_uri: 'tos/abc', override_resource_id: 'img_override', auth: 'UPLOAD-AUTH' }],
+            session_key: 'sess-1',
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('https://upload.example/')) return new Response('', { status: 200 });
+      if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) return new Response('{"code":0}', { status: 200 });
+      if (url.endsWith('/api/agent/v3/create_agent_task')) {
+        return new Response('event: thought\ndata: {"thought":"OK"}\n\nevent: turn_completion\ndata: {"task_completion":true}\n\n', {
+          status: 200, headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      throw new Error('unexpected ' + url);
+    };
+    try {
+      const r = await client.llmUtilsChat([
+        { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: dataUrl } }] },
+      ], 'glm-5.3-flash', false, { maxRetries: 0 });
+      assert.strictEqual(r.data.choices[0].message.content, 'OK');
+      const taskCall = calls.find((c) => c.url.endsWith('/api/agent/v3/create_agent_task'));
+      assert.ok(taskCall, '应请求 create_agent_task');
+      const pt = JSON.parse(agentV3.decryptAgentV3Body(
+        taskCall.init.body, taskCall.init.headers['x-request-pin'], taskCall.init.headers['x-requested-at'],
+      ));
+      const items = JSON.parse(pt.query);
+      assert.deepStrictEqual(items[1], { type: 'image', data: { image_id: 'img_override' } });
+      assert.ok(items[0].data.content.includes('看图'));
+    } finally {
+      authStub.ensureAuth = origEnsure;
+      authStub.headersFor = origHeaders;
+      authStub.getApiHost = origHost;
+      global.fetch = origFetch;
+    }
+  });
+
+  await t('flattenForAgentV3：多轮图片按上传顺序编号，未上传的历史图退回占位', () => {
+    const img = { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } };
+    const msgs = [
+      { role: 'user', content: [{ type: 'text', text: '第一张' }, img] },
+      { role: 'assistant', content: '看到了' },
+      { role: 'user', content: [{ type: 'text', text: '第二张' }, img] },
+    ];
+    const out = agentV3.flattenForAgentV3(msgs, { imageIds: ['img_1', 'img_2'] });
+    assert.ok(out.prompt.includes('第一张\n[图片 #1]'), out.prompt);
+    assert.ok(out.prompt.includes('第二张\n[图片 #2]'), out.prompt);
+    assert.ok(!out.prompt.includes('历史图片'), '全部上传时不应出现占位');
+
+    // 超出上限的早前图片 slots 为 null：文本退回占位，序号只数已上传的
+    const partial = agentV3.flattenForAgentV3(msgs, { imageIds: [null, 'img_2'] });
+    assert.ok(partial.prompt.includes('第一张\n[历史图片'), partial.prompt);
+    assert.ok(partial.prompt.includes('第二张\n[图片 #1]'), partial.prompt);
+  });
+
+  await t('collectImages：按出现顺序收集所有 user 轮图片（历史轮也重传）', () => {
+    const img = (u) => ({ type: 'image_url', image_url: { url: u } });
+    const urls = agentV3.collectImages([
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: [{ type: 'text', text: 'a' }, img('u1'), img('u2')] },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: [img('u3')] },
+    ]);
+    assert.deepStrictEqual(urls, ['u1', 'u2', 'u3']);
+  });
+
+  await t('llmUtilsChat：超过 5 张时只上传最近 5 张，早前图片退回占位', async () => {
+    const origEnsure = authStub.ensureAuth;
+    const origHeaders = authStub.headersFor;
+    const origHost = authStub.getApiHost;
+    const origFetch = global.fetch;
+    const calls = [];
+    let prepSeq = 0;
+    authStub.ensureAuth = async () => ({ id: 'a1', token: 'tok', userId: 'u1', edition: 'cn', _edition: 'cn', devices: { deviceId: 'd1' } });
+    authStub.headersFor = () => ({ 'Content-Type': 'application/json', Authorization: 'Cloud-IDE-JWT tok' });
+    authStub.getApiHost = () => 'https://mock.invalid';
+    const png = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.writeUInt32BE(2, 16);
+    png.writeUInt32BE(3, 20);
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    global.fetch = async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+        prepSeq += 1;
+        return new Response(JSON.stringify({
+          data: {
+            upload_hosts: ['upload.example'],
+            store_infos: [{ store_uri: `tos/${prepSeq}`, override_resource_id: `img_${prepSeq}`, auth: 'UPLOAD-AUTH' }],
+            session_key: 'sess-1',
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.startsWith('https://upload.example/')) return new Response('', { status: 200 });
+      if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) return new Response('{"code":0}', { status: 200 });
+      if (url.endsWith('/api/agent/v3/create_agent_task')) {
+        return new Response('event: thought\ndata: {"thought":"OK"}\n\nevent: turn_completion\ndata: {"task_completion":true}\n\n', {
+          status: 200, headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      throw new Error('unexpected ' + url);
+    };
+    try {
+      const images = Array.from({ length: 6 }, () => ({ type: 'image_url', image_url: { url: dataUrl } }));
+      await client.llmUtilsChat([
+        { role: 'user', content: [{ type: 'text', text: '六张图' }, ...images] },
+      ], 'glm-5.3-flash', false, { maxRetries: 0 });
+      const preps = calls.filter((c) => c.url.endsWith('/api/ide/v1/get_resource_upload_url'));
+      assert.strictEqual(preps.length, 5, '只应上传 5 张（单次上限）');
+      const taskCall = calls.find((c) => c.url.endsWith('/api/agent/v3/create_agent_task'));
+      const pt = JSON.parse(agentV3.decryptAgentV3Body(
+        taskCall.init.body, taskCall.init.headers['x-request-pin'], taskCall.init.headers['x-requested-at'],
+      ));
+      const items = JSON.parse(pt.query);
+      assert.strictEqual(items.filter((it) => it.type === 'image').length, 5);
+      assert.ok(items[0].data.content.includes('[历史图片'), items[0].data.content);
+      assert.ok(items[0].data.content.includes('[图片 #5]'), items[0].data.content);
+    } finally {
+      authStub.ensureAuth = origEnsure;
+      authStub.headersFor = origHeaders;
+      authStub.getApiHost = origHost;
+      global.fetch = origFetch;
+    }
+  });
+
   await t('SSE 翻译：thought 转 output、run_mcp 解包、client_ 前缀剥离、跨 chunk 分片与 done', async () => {
     const fixedSse = [
       'event: thought\ndata: {"thought":"回复","reasoning_content":"reason1"}\n',

@@ -278,6 +278,7 @@ trafficMod.logRequest = (entry) => logged.push(entry);
 
 // 上面三处打桩生效后才可以加载路由
 const anthropicRouter = require('../routes/anthropic');
+const responsesRouter = require('../routes/responses');
 
 let baseUrl = null;
 let httpServer = null;
@@ -290,6 +291,7 @@ async function ensureServer() {
   // 保持 ACL 分支（canUseModel 的 platform 参数）与线上一致。
   app.use((req, res, next) => { req.platform = 'trae'; req.authKey = null; next(); });
   app.use(anthropicRouter);
+  app.use(responsesRouter);
   httpServer = httpMod.createServer(app);
   await new Promise((r) => httpServer.listen(0, '127.0.0.1', r));
   baseUrl = `http://127.0.0.1:${httpServer.address().port}`;
@@ -668,6 +670,56 @@ t('本地应答：普通对话不命中（不得误吞正常请求）', async ()
   await post('/v1/messages', msgBody({ stream: false, max_tokens: 1 }));
   assert.strictEqual(upstreamStub.calls.length, 1, 'max_tokens=1 但文本不含 quota 时不得命中');
   assert.strictEqual(logged[0].localAnswer, undefined);
+});
+
+t('/v1/messages：Anthropic 图片块保留为 image_url 块上行（不再被静默丢弃）', async () => {
+  upstreamStub.calls.length = 0;
+  upstreamStub.data = {
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  };
+  const r = await post('/v1/messages', {
+    model: 'glm-5',
+    stream: false,
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: '看图' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+      ],
+    }],
+  });
+  assert.strictEqual(r.status, 200, `HTTP ${r.status}: ${r.text}`);
+  const user = upstreamStub.calls[0].messages.find((m) => m.role === 'user');
+  const img = user.content.find((c) => c.type === 'image_url');
+  assert.ok(img, `图片块应保留为 image_url，实际 ${JSON.stringify(user.content)}`);
+  assert.strictEqual(img.image_url.url, 'data:image/png;base64,iVBORw0KGgo=');
+});
+
+t('/v1/responses：input_image 块保留上行（不再被拼成纯文本丢弃）', async () => {
+  upstreamStub.calls.length = 0;
+  upstreamStub.data = {
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  };
+  const r = await post('/v1/responses', {
+    model: 'glm-5',
+    stream: false,
+    input: [{
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: '看图' },
+        { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
+      ],
+    }],
+  });
+  assert.strictEqual(r.status, 200, `HTTP ${r.status}: ${r.text}`);
+  const user = upstreamStub.calls[0].messages.find((m) => m.role === 'user');
+  const img = user.content.find((c) => c.type === 'input_image');
+  assert.ok(img, `input_image 应保留，实际 ${JSON.stringify(user.content)}`);
+  assert.strictEqual(img.image_url, 'data:image/png;base64,AAAA');
+  assert.ok(user.content.some((c) => c.type === 'text' && c.text === '看图'), 'input_text 应归一为 text');
 });
 
 // 汇总

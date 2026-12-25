@@ -845,6 +845,30 @@ t('classifyError 识别 quota', () => {
   assert.strictEqual(classifyError(e), 'quota');
 });
 
+t('agent-v3 图片错误归 request：不重试、不换号、不记账号/候选失败', () => {
+  const { classifyError: ce, isRetryable, isAccountSwitchHelpful } = require('../upstream/errors');
+  const imgErr = new Error('单张图片超过 5MB 上限');
+  imgErr.name = 'AgentV3ImageError';
+  imgErr.status = 400;
+  assert.strictEqual(ce(imgErr), 'request');
+  assert.strictEqual(isRetryable('request'), false, '图片校验失败重试无意义');
+  assert.strictEqual(isAccountSwitchHelpful('request'), false, '换账号解决不了图片本身的问题');
+
+  // pool.record 不得因请求侧错误累计 errorCount / 冷却账号
+  const a = pStore.add({ label: 'img-req', token: 't' }, 'import');
+  pool.record(a.id, 'request');
+  const after = pStore.get(a.id);
+  assert.strictEqual(after.errorCount || 0, 0, 'request 不应累计账号错误数');
+  assert.ok(!pool.inCooldown(after), 'request 不应冷却账号');
+  pStore.remove(a.id);
+
+  // health.markFail 不得计候选失败次数或冷却
+  const health = require('../model-router/health');
+  const r = health.markFail('vm/__test-request__', 'trae/x', 'request', imgErr, 20000);
+  assert.strictEqual(r.cooledForMs, 0);
+  assert.strictEqual(health.isCooling('vm/__test-request__', 'trae/x'), false);
+});
+
 t('classifyError：上下文超限归为终端错误 context_length（不 failover）', () => {
   const { classifyError: ce, isRetryable } = require('../upstream/errors');
   // WorkBuddy 真实报文（traffic 日志实测）
