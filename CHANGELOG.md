@@ -7,6 +7,31 @@
 
 ## Unreleased
 
+### Trae CN 主对话切换到加密的 `create_agent_task` 通道（2026-12-25）
+
+- **问题**：Trae CN 新版本客户端认证升级后，旧 `/api/agent/v3/llm_utils_chat` 明文通道的主对话被上游拒绝，网关对话失效。
+- **借鉴方案**：学习开源项目 `dingminhua/dsh-connect-trae` v4.20.0 的修复思路——不再请求 `llm_utils_chat`，而是走官方客户端主对话的加密 `POST /api/agent/v3/create_agent_task` 通道（masticate 协议：AES-256-GCM，密钥前 8 字节与随机 8 字节盐 XOR，`x-request-pin` 传盐，`x-requested-at` 作 AAD）。
+- **实现**：
+  - 新增 `src/upstream/agent-v3.js`：请求体加密/解密、`solo_agent` 任务体构造（工具封装为 `client_<name>` MCP 工具与 `run_mcp` 代理）、上游 SSE（`thought` / `output` / `tool_call` / `turn_completion`）翻译为网关既有 `output`/`done` 事件。
+  - `src/upstream/client.js`：`llmUtilsChat` 对 CN 账号默认改用 `create_agent_task`（非 CN 账号、WorkBuddy、`TRAE_UPSTREAM_CHAT_PATH` 覆盖、显式 `options.transport='llm_utils_chat'` 保持旧通道）；设 `TRAE_CHAT_TRANSPORT=llm_utils_chat` 或 `off` 可全局回退。
+  - 非流式与流式（OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`、Responses）共用 `llmUtilsChat`，无需改调用方。
+- **限制与已知边界**：
+  - `agent-v3` 当前不支持本轮（最后一条 user 消息内）图片输入，本地返回 HTTP 400（`invalid_request_error`）提示回退，不发送上游；历史轮图片以文本占位保留。
+  - Trae 通道的 `model=auto` 会映射到默认物理模型（默认 `deepseek-v4-flash`，可用环境变量 `TRAE_AGENT_V3_AUTO_MODEL` 覆盖，显式传 `options.config_name` 时优先），因为上游 `solo_agent` 名册没有字面量 `auto` 的 `config_name`（直接传会报 `4001 config item is empty for config opt`）。
+  - 流式上游错误（`event: error`）后不再补发 `done` 结束帧（`src/transform/sse.js`、`src/routes/openai.js`），避免错误被「假成功」吞掉。
+- **测试与验证**：新增 `src/test/agent-v3.test.js`（纳入 `npm test`）；对真实 Trae CN 上游实测 `deepseek-v4-flash`、`deepseek-v4-flash-official`、`glm-5.3-flash` 经加密 `create_agent_task` 均返回 200 且回复正确。
+
+### 模型列表平台隔离、密钥权限与毒探活自愈（2026-12-25）
+
+- **`auto` 归属误判修复**：`src/middleware/model-access.js` 的 `isQoderOnlyModel` 不再把 `auto` 当成 Qoder 独占模型（此前导致 Trae/WorkBuddy 密钥调 `model=auto` 被 403 拒绝，或 `platform=all` 密钥的 `auto` 被错误分派到 Qoder）。Qoder 专属端点 `/v1/qoder/chat/completions` 改为显式校验密钥平台必须是 `all`，并显式按 `model:qoder/*` 资源路径做 ACL 校验。
+- **`/v1/models` 平台隔离加固**：
+  - 绑定 `trae` 或 `workbuddy` 的访问密钥固定只看本平台列表，查询参数 `?platform=` 不再能越界覆盖（包括传非法值导致回退全量混合列表）。
+  - 通用密钥（`platform=all`）与登录密钥仍可用 `?platform=trae|workbuddy|qoder|raccoon|all` 显式过滤；按平台过滤时，虚拟模型也只列出在该平台有可用候选的条目。
+  - 说明：Trae 与 WorkBuddy 服务大量同名模型（如 `glm-5.3`），且 WorkBuddy 专属视图按客户端习惯使用不带 `wb/` 前缀的裸模型 ID，因此两个平台的列表在名字上本来就高度重叠；合并视图（`all`）中 WorkBuddy 模型带 `wb/` 前缀以示区分。
+- **请求信封绑定错误不再污染模型可用性与归属证据**：
+  - 新增 `isRequestBindingError`（`src/upstream/errors.js`）识别 `expr_path=...`、`parameter type does not match binding data`、`bad request: binding:` 这类请求报文字段类型不匹配错误（上游同样返回 `4001`）。`isModelConfigError` 排除这类错误，调度探活与修复脚本不再把它当成「模型不存在」。
+  - `src/models/availability.js` 启动载入时自动清理历史被误标的 `binding` 不可用记录；`src/models/platform-ownership.js` 在读写两侧同时忽略/拒写「池空（无可用账号）」和「请求绑定错误」的负探活证据，并将 Trae 与 WorkBuddy 的探活结论分槽存储，避免同名的跨平台模型互相覆盖。
+
 ### Trae CN 请求头对齐官方 AHA 层（2026-12-23）
 
 - **现象**：Trae 渠道（mchost.guru 域）请求 `llm_utils_chat` 时，上游按假客户端特征处理，
