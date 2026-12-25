@@ -18,6 +18,7 @@ function createStreamHandler(emit, opts = {}) {
   // 是否在残缺参数里注入 __incomplete/__raw 诊断标记（默认关闭，见 config.markIncompleteToolArgs）
   const markIncomplete = opts.markIncomplete === true;
   let currentEvent = '';
+  let terminalError = null;
   let toolUseAccum = ''; // 跨 chunk 缓冲未闭合的 tool JSON 文本
   /**
    * 原生 tool_calls 按 index 累积。
@@ -222,7 +223,9 @@ function createStreamHandler(emit, opts = {}) {
     if (!parsed || typeof parsed !== 'object') return;
     // 原生事件名驱动的对象
     if (parsed._type === 'event_name') { currentEvent = parsed.value; return; }
-    if (parsed.done) { flushNativeTools(true); emit({ type: 'done', finish_reason: 'stop' }); return; }
+    const ev = currentEvent;
+    // 上游可能在 error 事件后补一帧 {"done":true}：事件名仍是 error 时不得当正常结束。
+    if (parsed.done && ev !== 'error') { flushNativeTools(true); emit({ type: 'done', finish_reason: 'stop' }); return; }
 
     // Trae output 事件里可直接带原生 tool_calls（实测 DeepSeek/seed-code）
     if (Array.isArray(parsed.tool_calls) && parsed.tool_calls.length) {
@@ -230,7 +233,6 @@ function createStreamHandler(emit, opts = {}) {
       if (!parsed.response && !parsed.content && !parsed.reasoning_content && !parsed.reasoning) return;
     }
 
-    const ev = currentEvent;
     if (ev === 'output' || (!ev && (parsed.response != null || parsed.content != null))) {
       const out = { type: 'text' };
       if (parsed.response && (parsed.response.startsWith('Building prompt:') || parsed.response.startsWith('Completed building prompt'))) {
@@ -261,6 +263,7 @@ function createStreamHandler(emit, opts = {}) {
         else if (parsed.code != null) message = `upstream error code ${parsed.code}`;
         else message = 'upstream stream error';
       }
+      terminalError = { code: parsed.code, message };
       emit({ type: 'error', code: parsed.code, message });
       return;
     }
@@ -311,13 +314,14 @@ function createStreamHandler(emit, opts = {}) {
    * @param {string} line
    */
   function feedLine(line) {
+    if (terminalError) return;
     const trimmed = (line || '').trim();
     if (!trimmed) return;
     let parsed = null;
     if (trimmed.startsWith('event:')) { currentEvent = trimmed.substring(6).trim(); return; }
     if (trimmed.startsWith('data:')) {
       const data = trimmed.substring(5).trim(); // 兼容 "data:" 无空格
-      if (data === '[DONE]') { emit({ type: 'done', finish_reason: 'stop' }); return; }
+      if (data === '[DONE]') { currentEvent = ''; emit({ type: 'done', finish_reason: 'stop' }); return; }
       try { parsed = JSON.parse(data); } catch (e) { return; }
     } else {
       try { parsed = JSON.parse(trimmed); } catch (e) { return; }
@@ -327,6 +331,7 @@ function createStreamHandler(emit, opts = {}) {
 
   /** 归一化后的原始 chunk 入口（供路由层调用）。 */
   function ingest(parsed) {
+    if (terminalError) return;
     if (parsed && parsed.tool_calls && Array.isArray(parsed.tool_calls) && parsed.tool_calls.length) {
       handleNativeToolCalls(parsed.tool_calls);
       return;
@@ -335,6 +340,7 @@ function createStreamHandler(emit, opts = {}) {
   }
 
   function flushToolAccum() {
+    if (terminalError) return;
     flushNativeTools(true);
     if (toolUseAccum) {
       emit({ type: 'text', content: toolUseAccum });
@@ -345,6 +351,7 @@ function createStreamHandler(emit, opts = {}) {
   return {
     feedLine,
     ingest,
+    terminalError: () => terminalError,
     flushToolAccum,
     /** 是否出现过参数残缺的工具调用（B2：据此把末帧 finish_reason 定为 length）。 */
     sawIncompleteToolArgs: () => sawIncompleteToolArgs,

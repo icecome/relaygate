@@ -16,6 +16,7 @@ const { retryWithBackoff } = require('./errors');
 const { createStreamHandler } = require('../transform/sse');
 const { isTruncatedFinish } = require('../transform/finish');
 const debugTrace = require('../log/debug-trace');
+const agentV3 = require('./agent-v3');
 const fs = require('fs');
 const path = require('path');
 
@@ -219,16 +220,67 @@ function buildBody(messages, model, stream, options, authInfo) {
 }
 
 /**
- * 调用 llm_utils_chat 主端点。
+ * 对话通道选择：Trae CN 个人版默认走 agent-v3 加密主对话端点
+ * create_agent_task（3.4.42+ 明文 llm_utils_chat 全量 4011 access_rejected）。
+ * 回退方式：TRAE_CHAT_TRANSPORT=llm_utils_chat；企业版 / SG 非 CN 区域 / 自定义
+ * TRAE_UPSTREAM_CHAT_PATH 时保持旧 llm_utils_chat 通道。
+ */
+function useAgentV3Transport(authInfo, options) {
+  const mode = String(process.env.TRAE_CHAT_TRANSPORT || 'auto').toLowerCase();
+  if (mode === 'llm_utils_chat' || mode === 'off') return false;
+  if (process.env.TRAE_UPSTREAM_CHAT_PATH) return false;
+  if (options && options.transport === 'llm_utils_chat') return false;
+  const edition = String((authInfo && (authInfo._edition || authInfo.edition)) || '').toLowerCase();
+  if (edition === 'workbuddy') return false;
+  const regionRaw = authInfo && (authInfo.userRegion && authInfo.userRegion.region !== undefined
+    ? authInfo.userRegion.region : authInfo.userRegion);
+  const region = String(regionRaw || '').toUpperCase();
+  if (region && region !== 'CN' && edition !== 'cn') return false;
+  return edition === 'cn' || region === 'CN' || (!edition && !region && mode === 'agent_v3');
+}
+
+async function readUpstreamError(resp, pathLabel) {
+  const text = await resp.text();
+  const err = new Error(`${pathLabel} failed: ${resp.status} ${text}`);
+  err.status = resp.status;
+  err.bodyText = text;
+  const raRaw = resp.headers.get('retry-after');
+  if (raRaw) {
+    const sec = Number(raRaw);
+    if (Number.isFinite(sec) && sec > 0) {
+      err.retryAfterMs = Math.round(sec * 1000);
+    } else {
+      const at = Date.parse(raRaw);
+      if (Number.isFinite(at) && at > Date.now()) err.retryAfterMs = at - Date.now();
+    }
+  }
+  try {
+    const parsed = JSON.parse(text);
+    const code = parsed && (parsed.code ?? parsed.error_code);
+    if (code != null && !Number.isNaN(Number(code))) err.upstreamCode = Number(code);
+  } catch { /* non-json body */ }
+  return err;
+}
+
+/**
+ * 调用 Trae 对话上游（默认 agent-v3 create_agent_task，可回退 llm_utils_chat）。
  * stream=true 返回 { body: ReadableStream, function, logId }；
  * stream=false 返回 { data, function, logId }。
  */
 async function llmUtilsChat(messages, model, stream, options = {}) {
   return retryWithBackoff(async () => {
     const authInfo = await auth.ensureAuth(options.accountId);
-    const headers = auth.headersFor(authInfo, options.requestId, options.lastEventId);
-    const body = buildBody(messages, model, stream, options, authInfo);
-    const endpoint = `${auth.getApiHost(authInfo)}${config.upstreamChatPath}`;
+    const useV3 = useAgentV3Transport(authInfo, options);
+    const baseHeaders = auth.headersFor(authInfo, options.requestId, options.lastEventId);
+    const built = useV3 ? agentV3.buildAgentV3TaskBody(messages, model, options, authInfo) : null;
+    const body = useV3 ? built.body : buildBody(messages, model, stream, options, authInfo);
+    const endpoint = useV3
+      ? `${auth.getApiHost(authInfo)}${agentV3.AGENT_V3_PATH}`
+      : `${auth.getApiHost(authInfo)}${config.upstreamChatPath}`;
+    const label = useV3 ? 'agent_v3' : 'llm_utils_chat';
+    const enc = useV3 ? agentV3.encryptAgentV3Body(JSON.stringify(body)) : null;
+    const wireHeaders = useV3 ? agentV3.buildAgentV3Headers(baseHeaders, endpoint, enc) : baseHeaders;
+    const wirePayload = useV3 ? enc.body : JSON.stringify(body);
     // 调试探针：记录发往上游的请求形状（header 摘要 + body 关键字段），
     // 与入口 client_in 事件按 turnId 对齐，用于判断官方客户端经网关的调用与
     // 直连上游的差异。默认关闭（DEBUG_TRACE=1 开启），失败不影响转发。
@@ -240,14 +292,15 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
       endpoint,
       account: traceAccount,
       attemptKey: options.requestId || null,
-      headers,
+      headers: wireHeaders,
       body,
       chat: {
         function: body.function || null,
-        model: body.model || null,
+        model: body.model || body.config_name || null,
         stream: stream !== false,
-        tools: Array.isArray(body.tools) ? body.tools.length : 0,
+        tools: Array.isArray(body.tools) ? body.tools.length : (body.mcp_tool_list ? body.mcp_tool_list.reduce((n, s) => n + ((s.tools || []).length), 0) : 0),
         messages: Array.isArray(messages) ? messages.length : 0,
+        transport: label,
       },
     });
     const t0 = Date.now();
@@ -259,9 +312,9 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
       console.log(JSON.stringify({
         ts: new Date().toISOString(),
         tag: 'upstream',
-        path: config.upstreamChatPath,
+        path: useV3 ? agentV3.AGENT_V3_PATH : config.upstreamChatPath,
         function: body.function,
-        model: body.model || null,
+        model: body.model || body.config_name || null,
         stream: stream !== false,
         tools: Array.isArray(body.tools) ? body.tools.length : 0,
         account: options.accountId || null,
@@ -275,46 +328,29 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
     try {
       resp = await fetch(endpoint, applyProxy({
         method: 'POST',
-        headers,
-        body: JSON.stringify(body),
+        headers: wireHeaders,
+        body: wirePayload,
         signal: controller.signal,
       }));
     } catch (err) {
       clearTimeout(timer);
       if (err.name === 'AbortError') {
-        const e = new Error(`llm_utils_chat timed out after ${Math.round(config.requestTimeoutMs / 1000)}s`);
+        const e = new Error(`${label} timed out after ${Math.round(config.requestTimeoutMs / 1000)}s`);
         e.code = 'ETIMEDOUT';
         throw e;
       }
-      throw err;
+      // 保留底层网络错误码（ECONNREFUSED/ETIMEDOUT 等）：classifyError 依赖
+      // err.code 与 err.cause.code 判 network，包一层时丢掉会让重试层判成 other。
+      const causeCode = err.code || (err.cause && err.cause.code);
+      const wrapped = new Error(`${label} request failed: ${err.message}`, { cause: err.cause || err });
+      if (causeCode) wrapped.code = causeCode;
+      throw wrapped;
     }
     clearTimeout(timer);
 
     if (!resp.ok) {
-      const text = await resp.text();
-      const err = new Error(`${config.upstreamChatPath} failed: ${resp.status} ${text}`);
-      err.status = resp.status;
-      err.bodyText = text;
-      // 上游限流头：Retry-After 是服务端对恢复窗口的权威承诺，优先于本地估算。
-      // 此前不读这个头，pool.record 只能按 RATE_COOLDOWN_MS 指数退避猜——
-      // 上游说 3 小时、本地猜 20 秒时会「到点即撞」。
-      // 两种合法形态：秒数（"10800"）与 HTTP-date（"Wed, 21 Oct 2026 07:28:00 GMT"）。
-      const raRaw = resp.headers.get('retry-after');
-      if (raRaw) {
-        const sec = Number(raRaw);
-        if (Number.isFinite(sec) && sec > 0) {
-          err.retryAfterMs = Math.round(sec * 1000);
-        } else {
-          const at = Date.parse(raRaw);
-          if (Number.isFinite(at) && at > Date.now()) err.retryAfterMs = at - Date.now();
-        }
-      }
-      // 从 JSON 错误体提取业务码（如 {"code":4001}），供 isModelConfigError / classifyError 使用
-      try {
-        const parsed = JSON.parse(text);
-        const code = parsed && (parsed.code ?? parsed.error_code);
-        if (code != null && !Number.isNaN(Number(code))) err.upstreamCode = Number(code);
-      } catch { /* non-json body */ }
+      const err = await readUpstreamError(resp, useV3 ? agentV3.AGENT_V3_PATH : config.upstreamChatPath);
+      const text = err.bodyText || '';
       debugTrace.traceAttempt({
         attempt: 'error',
         status: resp.status,
@@ -330,6 +366,7 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
       throw err;
     }
 
+    const outStream = useV3 ? agentV3.translateAgentV3Stream(resp.body, built.allowedNames) : resp.body;
     if (stream !== false) {
       debugTrace.traceAttempt({
         attempt: 'ok',
@@ -341,12 +378,19 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
         contentType: resp.headers.get('content-type') || null,
         ttLogId: resp.headers.get('x-tt-logid') || null,
       });
-      return { body: resp.body, function: body.function };
+      return { body: outStream, function: body.function };
     }
 
     // 非流式：上游有时仍返回 SSE（Content-Type 或正文以 event:/data: 开头）
-    const contentType = String(resp.headers.get('content-type') || '');
-    const raw = await resp.text();
+    const contentType = useV3 ? 'text/event-stream' : String(resp.headers.get('content-type') || '');
+    let raw;
+    if (useV3) {
+      const chunks = [];
+      await consumeStream(outStream, (c) => chunks.push(c));
+      raw = chunks.join('');
+    } else {
+      raw = await resp.text();
+    }
     const nonStreamShape = contentType.includes('text/event-stream') || looksLikeSse(raw) ? 'sse'
       : /^\s*\{/.test(raw) ? 'json'
         : /^\s*</.test(raw) ? 'xml'
@@ -379,9 +423,12 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
     }
     if (nonStreamShape === 'sse') {
       const data = await aggregateSseToCompletion(raw, {
-        model: body.model || model || 'auto',
+        model: body.model || body.config_name || model || 'auto',
         userText: options.userText || '',
       });
+      if (!data || !data.choices || !data.choices.length) {
+        throw new Error('unexpected aggregate SSE response');
+      }
       return { data, function: body.function };
     }
     let data;
@@ -403,7 +450,15 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
     }
     if (nonStreamShape === 'json') traceOk();
     return { data, function: body.function };
-  }, { maxRetries: config.maxRetries, baseDelay: config.retryBaseDelay });
+  }, {
+    // 调用方显式传入时优先（测试用 maxRetries:0 禁用重试，不能被子配置覆盖）。
+    maxRetries: options.maxRetries ?? config.maxRetries,
+    baseDelay: options.retryBaseDelay ?? config.retryBaseDelay,
+    classify: (err) => {
+      if (err && err.code === 'UPSTREAM_STREAM_ERROR') return 'other';
+      return null;
+    },
+  });
 }
 
 /**
@@ -453,8 +508,6 @@ async function aggregateSseToCompletion(rawText, { model, userText } = {}) {
   let content = '';
   let reasoning = '';
   let finishReason = 'stop';
-  let streamError = null;
-  let streamErrorCode = null;
   let usage = null; // 上游 token_usage 事件（真实 token 消耗）
   const toolCalls = [];
 
@@ -470,10 +523,6 @@ async function aggregateSseToCompletion(rawText, { model, userText } = {}) {
       case 'done':
         finishReason = evt.finish_reason || 'stop';
         break;
-      case 'error':
-        streamError = evt.message || 'upstream stream error';
-        streamErrorCode = evt.code;
-        break;
       case 'token_usage':
         usage = evt.data;
         break;
@@ -486,10 +535,11 @@ async function aggregateSseToCompletion(rawText, { model, userText } = {}) {
   for (const line of lines) handler.feedLine(line);
   handler.flushToolAccum();
 
-  if (streamError) {
-    const e = new Error(streamError);
+  if (handler.terminalError()) {
+    const { message, code } = handler.terminalError();
+    const e = new Error(message);
     e.code = 'UPSTREAM_STREAM_ERROR';
-    if (streamErrorCode != null) e.upstreamCode = streamErrorCode;
+    if (code != null) e.upstreamCode = code;
     throw e;
   }
 
@@ -549,7 +599,7 @@ async function consumeStream(body, onText, debugCtx) {
         if (done) break;
         const chunk = decoder.decode(value, { stream: true });
         if (SSE_DEBUG()) sseDebugWrite(debugCtx && debugCtx.requestId, debugCtx && debugCtx.accountId, debugCtx && debugCtx.model, { type: 'chunk', chunk: chunk.slice(0, 2000) });
-        onText(chunk);
+        if (chunk) onText(chunk);
       }
     } finally {
       // 异常退出（含客户端断开、上游中断）必须释放 body，否则连接与 pool 的
@@ -581,4 +631,4 @@ async function consumeStream(body, onText, debugCtx) {
   }
 }
 
-module.exports = { llmUtilsChat, getModelDetailParam, buildBody, upstreamModelName, consumeStream };
+module.exports = { llmUtilsChat, getModelDetailParam, buildBody, upstreamModelName, consumeStream, aggregateSseToCompletion };

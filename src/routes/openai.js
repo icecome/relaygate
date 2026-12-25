@@ -6,7 +6,7 @@
  */
 const { Router } = require('express');
 const { llmUtilsChat, consumeStream } = require('../upstream/client');
-const { isRateLimitCode, isModelConfigError } = require('../upstream/errors');
+const { isModelConfigError } = require('../upstream/errors');
 const { sniffHead } = require('../lib/sse-sniff');
 const { resolveMaxTokens } = require('../lib/effort');
 const wbChat = require('../workbuddy/chat');
@@ -698,12 +698,12 @@ router.post('/v1/chat/completions', async (req, res) => {
             }
             break;
           case 'done':
+            if (handler.terminalError()) break;
             roundFinish = evt.finish_reason || 'stop';
             break;
           case 'error': {
             // 抛错交还账号池：流未开始时由外层整体轮换；已开始则由外层补错误帧
             requestError = evt.message;
-            if (isRateLimitCode(evt.code)) pool.record(accountId, 'rate_limit', { model, message: evt.message });
             const e = new Error(evt.message || 'upstream stream error');
             e.code = 'UPSTREAM_STREAM_ERROR';
             if (evt.code != null) e.upstreamCode = evt.code;
@@ -726,6 +726,13 @@ router.post('/v1/chat/completions', async (req, res) => {
       }, { requestId: completionId, accountId, model });
       feeder.flush();
       handler.flushToolAccum();
+      if (handler.terminalError()) {
+        const { message, code } = handler.terminalError();
+        const e = new Error(message);
+        e.code = 'UPSTREAM_STREAM_ERROR';
+        if (code != null) e.upstreamCode = code;
+        throw e;
+      }
 
       // 没解析出任何事件 = 上游故障，不是「空回复成功」。抛错交还 pool.run：
       // 流未开始时整体轮换账号；已开始时由外层补错误帧。绝不让客户端拿到空答案。
@@ -994,7 +1001,9 @@ router.post('/v1/chat/completions', async (req, res) => {
       durationMs: Date.now() - startedAt,
       error: err.message,
     });
-    return res.status(status).json({ error: { message: err.message, type: 'internal_error' } });
+    return res.status(status).json({
+      error: { message: err.message, type: status >= 500 ? 'internal_error' : 'invalid_request_error' },
+    });
   }
 });
 

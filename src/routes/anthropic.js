@@ -12,7 +12,6 @@
  */
 const { Router } = require('express');
 const { llmUtilsChat, consumeStream } = require('../upstream/client');
-const { isRateLimitCode } = require('../upstream/errors');
 const { createStreamHandler } = require('../transform/sse');
 const { isTruncatedFinish } = require('../transform/finish');
 const config = require('../config');
@@ -412,15 +411,6 @@ router.post('/v1/messages', async (req, res) => {
   let anthropicNextBlock = 0;
   let anthropicTextBlock = -1; // 文本块序号：首个 text 事件分配，连续 delta 共用
   let upstreamFinish = null; // 上游 done 事件的结束原因（截断判定依据）
-  /**
-   * 流式错误回灌账号池用的账号 id。
-   *
-   * 必须是 ref 而非普通变量：handler 回调在 `pool.run(...)` 内部被调用，
-   * 此刻 pool.run 尚未返回，外层 `let` 变量仍为 null —— 用普通变量会让
-   * /v1/messages 的流内限流错误永远无法回灌账号池（openai.js 用闭包参数、
-   * responses.js 在 run 之后使用，两者均正确，只有此处必须用 ref）。
-   */
-  const streamAccountIdRef = { current: null };
   // 形状判定兜底（见 lib/sse-sniff.js）：上游忽略 stream=true 返回 JSON 时，
   // 这里会照样收尾成 stop_reason=end_turn + 空 content —— 一个不报错的空答案。
   let sawEvent = false;
@@ -447,15 +437,15 @@ router.post('/v1/messages', async (req, res) => {
         toolCallCount += 1;
         bytes = out.toolCall(msgId, model, evt.call, anthropicNextBlock++);
         break;
-      case 'done': upstreamFinish = evt.finish_reason || 'stop'; return;
+      case 'done':
+        if (!handler.terminalError()) upstreamFinish = evt.finish_reason || 'stop';
+        return;
       case 'token_usage': lastUsage = evt.data || null; return;
       case 'error':
+        // 流内错误统一由外层 terminalError 抛出后走 catch 写唯一一帧 error，
+        // 避免同一条流里出现两帧错误（旧帧格式也不合规）。
         requestError = evt.message;
-        if (isRateLimitCode(evt.code) && streamAccountIdRef.current) {
-          pool.record(streamAccountIdRef.current, 'rate_limit', { model, message: evt.message });
-        }
-        bytes = out.error(msgId, model, evt.code, evt.message);
-        break;
+        return;
       default: return;
     }
     bytes.forEach((d) => { if (!res.writableEnded) res.write(d); });
@@ -464,8 +454,6 @@ router.post('/v1/messages', async (req, res) => {
   try {
     const { result: up, accountId } = await pool.run(async (accountId) =>
       llmUtilsChat(upstreamMessages, model, true, { tools, max_tokens: effMaxTokens, accountId }), { model });
-    // 先记下账号再开始喂流：流内回调依赖它回灌限流计数
-    streamAccountIdRef.current = accountId;
     logAccountId = accountId;
     const feeder = createLineFeeder((line) => handler.feedLine(line));
     await consumeStream(up.body, (text) => {
@@ -482,6 +470,13 @@ router.post('/v1/messages', async (req, res) => {
         + (kind === 'json' ? '：上游忽略了 stream=true，返回的是完整 JSON 正文' : ''));
       e.status = 502;
       e.code = 'UPSTREAM_NOT_STREAM';
+      throw e;
+    }
+    if (handler.terminalError()) {
+      const { code, message } = handler.terminalError();
+      const e = new Error(message);
+      e.code = 'UPSTREAM_STREAM_ERROR';
+      if (code != null) e.upstreamCode = code;
       throw e;
     }
     if (!res.writableEnded) {

@@ -9,7 +9,6 @@
  */
 const { Router } = require('express');
 const { llmUtilsChat, consumeStream } = require('../upstream/client');
-const { isRateLimitCode } = require('../upstream/errors');
 const { normalizeTraeMessages } = require('../transform/request');
 const { createStreamHandler } = require('../transform/sse');
 const { sniffHead } = require('../lib/sse-sniff');
@@ -121,13 +120,11 @@ router.post('/v1/responses', async (req, res) => {
     // 成因与取值见 lib/sse-heartbeat.js。
     const heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
 
-    let streamAccountId = null;
     let lastUsage = null;
     try {
       const { result: up, accountId } = await pool.run(async (accountId) =>
         llmUtilsChat(normalizeTraeMessages(messages), model, true, { tools: body.tools, accountId }),
         { stickyKey, stickyAccountId, model });
-      streamAccountId = accountId;
       if (stickyKey && accountId) sticky.bind(stickyKey, accountId);
 
       // 形状判定兜底（见 lib/sse-sniff.js）：上游忽略 stream=true 返回 JSON 时，
@@ -159,6 +156,13 @@ router.post('/v1/responses', async (req, res) => {
       });
       feeder.flush();
       handler.flushToolAccum();
+      if (handler.terminalError()) {
+        const { message, code } = handler.terminalError();
+        const e = new Error(message);
+        e.code = 'UPSTREAM_STREAM_ERROR';
+        if (code != null) e.upstreamCode = code;
+        throw e;
+      }
       if (!sawEvent) {
         const kind = sniffHead(firstRaw);
         const e = new Error(`upstream sent no SSE event (shape=${kind}) for a streaming request`
@@ -182,7 +186,6 @@ router.post('/v1/responses', async (req, res) => {
       });
     } catch (err) {
       // 流内错误经 handler 抛出，这里回灌账号池触发冷却/轮换
-      if (isRateLimitCode(err.upstreamCode) && streamAccountId) pool.record(streamAccountId, 'rate_limit', { model, message: err.message });
       const status = err.status && err.status >= 400 ? err.status : 500;
       heartbeat.stop();
       sseWrite(res, 'response.failed', {

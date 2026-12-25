@@ -627,6 +627,7 @@ async function dispatchTraeStream(provider, remoteModel, body, res, opts = {}) {
           toolCallIndex += 1;
           break;
         case 'done':
+          if (handler.terminalError()) break;
           roundFinish = evt.finish_reason || 'stop';
           break;
         case 'error': {
@@ -652,6 +653,13 @@ async function dispatchTraeStream(provider, remoteModel, body, res, opts = {}) {
     }, { requestId: completionId, accountId, model: remoteModel });
     feeder.flush();
     handler.flushToolAccum();
+    if (handler.terminalError()) {
+      const { message, code } = handler.terminalError();
+      const e = new Error(message);
+      e.code = 'UPSTREAM_STREAM_ERROR';
+      if (code != null) e.upstreamCode = code;
+      throw e;
+    }
 
     // 形状判定兜底：上游没给任何 SSE 事件时抛错交还上层（未提交答案 → 仍可换候选），
     // 而不是安静地发一个空回复。

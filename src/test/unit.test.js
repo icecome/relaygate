@@ -4030,6 +4030,146 @@ t('dispatchTraeStream：上游 error 事件抛错（未写头时可切换候选�
   }
 });
 
+t('SSE error 后 buffer 文本不被当作成功；done 放在 error 前仍可结束', async () => {
+  const events = [];
+  const handler = createStreamHandler((evt) => events.push(evt));
+  handler.feedLine('event: error');
+  handler.feedLine('data: {"code":4011,"message":"access_rejected [U002]"}');
+  handler.feedLine('event: output');
+  handler.feedLine('data: {"content":"不应交付"}');
+  handler.flushToolAccum();
+  assert.deepStrictEqual(events, [{ type: 'error', code: 4011, message: 'access_rejected [U002]' }]);
+  assert.strictEqual(handler.terminalError().code, 4011);
+  const earlier = [];
+  const second = createStreamHandler((evt) => earlier.push(evt));
+  second.feedLine('data: {"done":true,"finish_reason":"stop"}');
+  second.feedLine('event: error');
+  second.feedLine('data: {"code":4011,"message":"[U002]"}');
+  assert.deepStrictEqual(earlier.map((e) => e.type), ['done', 'error']);
+});
+
+t('SSE 只有 error、没有正常结束帧时，dispatchTraeStream 显式失败（短尾部也如此）', async () => {
+  const dispatch = require('../model-router/dispatch');
+  const pool = require('../credentials/pool');
+  const client = require('../upstream/client');
+  const origRun = pool.run;
+  const origChat = client.llmUtilsChat;
+  const origConsume = client.consumeStream;
+  pool.run = async (fn) => fn('acct-test');
+  client.llmUtilsChat = async () => ({ body: {} });
+  client.consumeStream = async (body, onText) => {
+    onText('event: error\ndata: {"code":4011,"message":"[U002]"}');
+  };
+  const res = { writableEnded: false, setHeader() {}, flushHeaders() {}, write() { return true; }, end() { this.writableEnded = true; } };
+  try {
+    await assert.rejects(
+      () => dispatch.dispatchStream({ type: 'builtin', builtin: 'trae' }, 'glm-5.3', { messages: [{ role: 'user', content: 'hi' }] }, res, {}),
+      (e) => e.code === 'UPSTREAM_STREAM_ERROR' && e.upstreamCode === 4011 && !res.writableEnded,
+    );
+  } finally {
+    pool.run = origRun;
+    client.llmUtilsChat = origChat;
+    client.consumeStream = origConsume;
+  }
+});
+
+t('dispatchTraeStream：带 done 的 SSE error 报错，不补正常收尾', async () => {
+  const dispatch = require('../model-router/dispatch');
+  const pool = require('../credentials/pool');
+  const client = require('../upstream/client');
+  const origRun = pool.run;
+  const origChat = client.llmUtilsChat;
+  const origConsume = client.consumeStream;
+  pool.run = async (fn) => fn('acct-test');
+  client.llmUtilsChat = async () => ({ body: {} });
+  client.consumeStream = async (body, onText) => {
+    onText('data: {"content":"已发送"}\n\nevent: error\ndata: {"code":4011,"message":"[U002]"}\n\ndata: {"done":true,"finish_reason":"stop"}\n\n');
+  };
+  const res = { writableEnded: false, setHeader() {}, flushHeaders() {}, write() { return true; }, end() { this.writableEnded = true; } };
+  try {
+    await assert.rejects(
+      () => dispatch.dispatchStream({ type: 'builtin', builtin: 'trae' }, 'glm-5.3', { messages: [{ role: 'user', content: 'hi' }] }, res, {}),
+      (e) => e.code === 'UPSTREAM_STREAM_ERROR' && e.upstreamCode === 4011 && !res.writableEnded,
+    );
+  } finally {
+    pool.run = origRun;
+    client.llmUtilsChat = origChat;
+    client.consumeStream = origConsume;
+  }
+});
+
+t('聚合 SSE error 即使同段带 [DONE] 仍抛错', async () => {
+  const client = require('../upstream/client');
+  const origFetch = global.fetch;
+  const authStub = require('../auth/index');
+  const ensure = authStub.ensureAuth;
+  const oldHead = authStub.headersFor;
+  const oldHost = authStub.getApiHost;
+  const acctInfo = { id: 'acct-test', token: 'test', userId: 'u', devices: null };
+  authStub.ensureAuth = async () => acctInfo;
+  authStub.headersFor = () => ({});
+  authStub.getApiHost = () => 'http://127.0.0.1:9';
+  let calls = 0;
+  const raw = 'event: error\ndata: {"code":4011,"message":"[U002]"}\ndata: [DONE]\n\n';
+  global.fetch = async () => {
+    calls += 1;
+    return new Response(raw, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  try {
+    await assert.rejects(
+      () => client.aggregateSseToCompletion(raw, { model: 'glm-5.3' }),
+      e => e.code === 'UPSTREAM_STREAM_ERROR' && e.upstreamCode === 4011,
+    );
+    assert.strictEqual(calls, 0, '聚合器不应触发 fetch');
+    await assert.rejects(
+      () => client.llmUtilsChat([{ role: 'user', content: 'hi' }], 'glm-5.3', false, { accountId: acctInfo.id }),
+      (e) => e.code === 'UPSTREAM_STREAM_ERROR' && e.upstreamCode === 4011,
+    );
+  } finally {
+    global.fetch = origFetch;
+    authStub.ensureAuth = ensure;
+    authStub.headersFor = oldHead;
+    authStub.getApiHost = oldHost;
+  }
+});
+
+t('连接被拒绝保留底层 code，供 pool 识别网络错误', async () => {
+  const wbAuth = require('../workbuddy/auth');
+  const origReadAuth = wbAuth.readAuthFile;
+  wbAuth.readAuthFile = () => ({ token: 'test', userId: 'u', devices: null });
+  const baseURL = process.env.UPSTREAM_BASE_URL;
+  const apiHost = process.env.TRAE_API_HOST;
+  process.env.UPSTREAM_BASE_URL = 'http://127.0.0.1:9';
+  process.env.TRAE_API_HOST = 'http://127.0.0.1:9';
+  const store = require('../credentials/store');
+  const find = store.list;
+  store.list = () => find().filter((a) => a.id === 'acct-mock-net');
+  const acct = store.add({ label: 'mock-net', token: 'test', id: 'acct-mock-net' }, 'import');
+  // 不访问真实端点。原生 fetch 连本地已关闭端口；测试进程没有外部凭据。
+  const tempAuth = require('../auth/index');
+  const origEnsure = tempAuth.ensureAuth;
+  tempAuth.ensureAuth = async () => ({ id: acct.id, token: 'test', userId: 'u', devices: null });
+  const origHeaders = tempAuth.headersFor;
+  tempAuth.headersFor = () => ({ 'content-type': 'application/json' });
+  const origHost = tempAuth.getApiHost;
+  tempAuth.getApiHost = (info) => info.host || process.env.UPSTREAM_BASE_URL;
+  try {
+    await assert.rejects(
+      () => require('../upstream/client').llmUtilsChat([{ role: 'user', content: 'hi' }], 'glm-5.3', false, { accountId: acct.id }),
+      (e) => e.message.includes('llm_utils_chat request failed: fetch failed'),
+    );
+  } finally {
+    wbAuth.readAuthFile = origReadAuth;
+    tempAuth.ensureAuth = origEnsure;
+    tempAuth.headersFor = origHeaders;
+    tempAuth.getApiHost = origHost;
+    store.list = find;
+    if (acct) store.remove(acct.id);
+    if (baseURL === undefined) delete process.env.UPSTREAM_BASE_URL; else process.env.UPSTREAM_BASE_URL = baseURL;
+    if (apiHost === undefined) delete process.env.TRAE_API_HOST; else process.env.TRAE_API_HOST = apiHost;
+  }
+});
+
 t('dispatchTraeStream + 提交闸门：只出过思考就失败时，降级窗口仍然开着（本次修复的目标）', async () => {
   const dispatch = require('../model-router/dispatch');
   const { createStreamGate } = require('../model-router/stream-gate');
@@ -4066,6 +4206,7 @@ t('dispatchTraeStream + 提交闸门：只出过思考就失败时，降级窗�
     client.consumeStream = origConsume;
   }
 });
+
 
 t('dispatchTraeStream + 提交闸门：交付答案后立即提交，禁止再换候选', async () => {
   const dispatch = require('../model-router/dispatch');

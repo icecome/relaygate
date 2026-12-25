@@ -169,9 +169,10 @@ function classifyError(err) {
   if (err.status === 401 || err.status === 403) return 'auth';
   // 上游 SSE 内嵌 error 事件（HTTP 200）时，错误码只能靠 err.upstreamCode 携带
   if (err.status === 429 || RATE_LIMIT_CODES.some((c) => msg.includes(String(c)))) return 'rate_limit';
-  if (err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT' || err.code === 'ECONNABORTED' || err.code === 'ENOTFOUND') {
-    return 'network';
-  }
+  const networkCodes = new Set([
+    'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT',
+  ]);
+  if (networkCodes.has(err.code) || networkCodes.has(err.cause && err.cause.code)) return 'network';
   return 'other';
 }
 
@@ -372,22 +373,25 @@ function isContextLengthErrorKind(kind) {
 /**
  * 指数退避重试，仅对可重试错误生效。
  * @param {Function} fn
- * @param {{maxRetries?:number, baseDelay?:number}} opts
+ * @param {{maxRetries?:number, baseDelay?:number, classify?:(err: Error) => string|null}} opts
  */
 async function retryWithBackoff(fn, opts = {}) {
   const maxRetries = opts.maxRetries ?? 3;
   const baseDelay = opts.baseDelay ?? 2000;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  // 循环自身不设上限：终止只由 isRetryable/last 抛错或成功返回决定。
+  // 旧写法 `attempt <= maxRetries` 会在 maxRetries:0 时返回 undefined，
+  // 或在自定义 maxAttempt 超过 maxRetries 时静默成功返回 undefined。
+  for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
     } catch (err) {
-      const kind = classifyError(err);
+      const kind = opts.classify ? (opts.classify(err) || classifyError(err)) : classifyError(err);
       // 4011 抽样拒单是毫秒级瞬时态：同号立即短退避重试（上限 4 次，~0.33^4 仍失败的概率极低）。
       // 它不走账号冷却，所以这里多试几次成本只有请求延迟，不烧账号健康度。
       const maxAttempt = kind === 'access_rejected'
-        ? 4
-        : kind === 'rate_limit' ? 1 : maxRetries;
+        ? Math.min(maxRetries, 4)
+        : kind === 'rate_limit' ? Math.min(maxRetries, 1) : maxRetries;
       const last = attempt >= maxAttempt;
       if (debugTrace.enabled()) {
         debugTrace.traceAttempt({
