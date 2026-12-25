@@ -268,11 +268,35 @@ async function readUpstreamError(resp, pathLabel) {
  * stream=false 返回 { data, function, logId }。
  */
 async function llmUtilsChat(messages, model, stream, options = {}) {
+  // 同一账号内的重试（如 4011 抽样拒单）复用已上传的 image_id，避免重复上传。
+  let imageUploadCache = null;
   return retryWithBackoff(async () => {
     const authInfo = await auth.ensureAuth(options.accountId);
     const useV3 = useAgentV3Transport(authInfo, options);
     const baseHeaders = auth.headersFor(authInfo, options.requestId, options.lastEventId);
-    const built = useV3 ? agentV3.buildAgentV3TaskBody(messages, model, options, authInfo) : null;
+    // agent-v3 图片：官方链路是先把图片上传到资源服务拿 image_id，再随 query 下发。
+    // 上游是无状态任务（不带 history_id），多轮追问要看到早前图片，user 轮图片全部重传。
+    // 上传失败直接抛 400（AgentV3ImageError），不静默丢图也不回退旧通道。
+    let v3Options = options;
+    if (useV3 && !Array.isArray(options.imageIds)) {
+      const imageUrls = agentV3.collectImages(messages);
+      if (imageUrls.length) {
+        // 上游单轮最多 5 张：超限时保留最近的 5 张，早前图片在文本里退回占位说明
+        // （slots 与 collectImages 一一对齐，null 表示该图本轮未随 query 下发）。
+        const key = imageUrls.join('\n');
+        if (!imageUploadCache || imageUploadCache.key !== key) {
+          const keep = imageUrls.slice(-agentV3.IMAGE_MAX_COUNT);
+          const ids = await agentV3.uploadImages(keep, authInfo, {
+            apiHost: auth.getApiHost(authInfo),
+            headers: baseHeaders,
+          });
+          const slots = new Array(imageUrls.length - keep.length).fill(null).concat(ids);
+          imageUploadCache = { key, slots };
+        }
+        v3Options = { ...options, imageIds: imageUploadCache.slots };
+      }
+    }
+    const built = useV3 ? agentV3.buildAgentV3TaskBody(messages, model, v3Options, authInfo) : null;
     const body = useV3 ? built.body : buildBody(messages, model, stream, options, authInfo);
     const endpoint = useV3
       ? `${auth.getApiHost(authInfo)}${agentV3.AGENT_V3_PATH}`

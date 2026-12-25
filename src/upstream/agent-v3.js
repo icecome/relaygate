@@ -15,15 +15,29 @@ const crypto = require('crypto');
 const { getAppVersion, getIdeVersion } = require('../lib/version-defaults');
 
 const AGENT_V3_PATH = '/api/agent/v3/create_agent_task';
+const UPLOAD_PATH = '/api/ide/v1/get_resource_upload_url';
+const COMMIT_PATH = '/api/ide/v1/commit_resource_upload_result';
 const DEFAULT_BASE_KEY_HEX = '6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955';
-const HISTORICAL_IMAGE_PLACEHOLDER = '[历史图片（早前轮次已发过，本轮未重新附上）]';
+const HISTORICAL_IMAGE_PLACEHOLDER = '[历史图片（本轮未随请求附上）]';
 const SYSTEM_ROLES = new Set(['system', 'developer']);
 const IMAGE_PART_TYPES = new Set(['image_url', 'image', 'input_image']);
+// 官方客户端（ai-modules-chat / solo-lite）单轮最多 5 张；图片上传前会压到 ≤ 1MB，
+// 校验上限 20MB。网关不做压缩，取 5MB 作保守上限（再大的图请客户端自行压缩）。
+const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+const IMAGE_MAX_COUNT = 5;
 
 class AgentV3UnsupportedImageError extends Error {
   constructor() {
-    super('agent-v3 当前不支持本轮图片输入（可设 TRAE_CHAT_TRANSPORT=llm_utils_chat 回退旧通道）');
+    super('agent-v3 本轮图片缺少上传结果（需先经 uploadImages 上传并传 imageIds）');
     this.name = 'AgentV3UnsupportedImageError';
+    this.status = 400;
+  }
+}
+
+class AgentV3ImageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'AgentV3ImageError';
     this.status = 400;
   }
 }
@@ -85,6 +99,137 @@ function decryptAgentV3Body(bodyBase64, pin, requestedAt) {
   return Buffer.concat([decipher.update(blob.subarray(12, blob.length - 16)), decipher.final()]).toString('utf8');
 }
 
+let _crc32Table = null;
+function crc32Hex(buf) {
+  if (!_crc32Table) {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    _crc32Table = t;
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = _crc32Table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return ((c ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
+}
+
+function parseDataUrl(url) {
+  const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(url);
+  if (!m) return null;
+  const mime = m[1] || 'image/png';
+  const data = m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8');
+  return { mime, data };
+}
+
+/** 只读 PNG / JPEG 的宽高；其余格式返回 null（上游允许不带 scale_param）。 */
+function imageSizeOf(buf) {
+  if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i += 1; continue; }
+      const marker = buf[i + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+      const len = buf.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) };
+      }
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+async function loadImageBytes(url, fetchImpl) {
+  const s = str(url).trim();
+  if (!s) throw new AgentV3ImageError('图片地址为空');
+  const dataUrl = parseDataUrl(s);
+  if (dataUrl) return dataUrl;
+  if (!/^https?:\/\//i.test(s)) throw new AgentV3ImageError('图片只支持 data URL 或 http(s) 链接');
+  const resp = await fetchImpl(s, { method: 'GET', signal: AbortSignal.timeout(60000) });
+  if (!resp.ok) throw new AgentV3ImageError(`图片下载失败：HTTP ${resp.status}`);
+  const data = Buffer.from(await resp.arrayBuffer());
+  const mime = str(resp.headers.get('content-type') || 'image/png').split(';')[0].trim() || 'image/png';
+  return { mime, data };
+}
+
+/**
+ * 把图片上传到 Trae 资源服务，返回上游可引用的 image_id 列表。
+ * 官方链路：POST /api/ide/v1/get_resource_upload_url → PUT 到上传主机（Authorization +
+ * Content-CRC32 + X-Storage-U）→ POST /api/ide/v1/commit_resource_upload_result。
+ */
+async function uploadImages(imageUrls, authInfo, opts = {}) {
+  const urls = (Array.isArray(imageUrls) ? imageUrls : []).map((u) => str(u).trim()).filter(Boolean);
+  if (!urls.length) return [];
+  if (urls.length > IMAGE_MAX_COUNT) throw new AgentV3ImageError(`单次最多上传 ${IMAGE_MAX_COUNT} 张图片`);
+  const auth = require('../auth');
+  const fetchImpl = opts.fetch || global.fetch;
+  const apiHost = str(opts.apiHost || auth.getApiHost(authInfo));
+  const baseHeaders = opts.headers || auth.headersFor(authInfo);
+  const jsonHeaders = { ...baseHeaders, 'Content-Type': 'application/json' };
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 60000;
+
+  const uploadOne = async (url) => {
+    const loaded = await loadImageBytes(url, fetchImpl);
+    if (loaded.data.length > IMAGE_MAX_BYTES) {
+      throw new AgentV3ImageError(`单张图片超过 ${IMAGE_MAX_BYTES / 1024 / 1024}MB 上限`);
+    }
+    const size = imageSizeOf(loaded.data) || { width: 0, height: 0 };
+    const target = `${crypto.randomUUID().replace(/-/g, '')}_${size.width}x${size.height}.trae`;
+    const prepBody = { targets: [target], biz_type: 'image' };
+    if (size.width > 0 && size.height > 0) prepBody.scale_param = { width: size.width, height: size.height };
+    const prepResp = await fetchImpl(`${apiHost}${UPLOAD_PATH}`, {
+      method: 'POST', headers: jsonHeaders, body: JSON.stringify(prepBody), signal: AbortSignal.timeout(timeoutMs),
+    });
+    const prepText = await prepResp.text().catch(() => '');
+    if (!prepResp.ok) throw new AgentV3ImageError(`申请图片上传地址失败：HTTP ${prepResp.status} ${prepText.slice(0, 200)}`);
+    let prep;
+    try { prep = JSON.parse(prepText); } catch { throw new AgentV3ImageError('申请图片上传地址返回非 JSON'); }
+    if (prep && prep.code != null && Number(prep.code) !== 0) {
+      throw new AgentV3ImageError(`申请图片上传地址失败：code=${prep.code} ${str(prep.message).slice(0, 200)}`);
+    }
+    const info = (prep && prep.data) || prep || {};
+    const uploadHost = Array.isArray(info.upload_hosts) ? info.upload_hosts[0] : '';
+    const storeInfo = Array.isArray(info.store_infos) ? info.store_infos[0] : null;
+    const storeUri = storeInfo && str(storeInfo.store_uri);
+    if (!uploadHost || !storeUri) throw new AgentV3ImageError('申请图片上传地址返回缺少 upload_hosts/store_infos');
+    const putUrl = `https://${uploadHost}/${storeUri.replace(/^\//, '')}`;
+    const putHeaders = {
+      'Content-Type': loaded.mime || 'application/octet-stream',
+      'Content-CRC32': crc32Hex(loaded.data),
+    };
+    if (storeInfo.auth) putHeaders.Authorization = str(storeInfo.auth);
+    const uid = str(authInfo && authInfo.userId);
+    if (uid) putHeaders['X-Storage-U'] = encodeURIComponent(uid);
+    const putResp = await fetchImpl(putUrl, {
+      method: 'PUT', headers: putHeaders, body: loaded.data, signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!putResp.ok) {
+      const t = await putResp.text().catch(() => '');
+      throw new AgentV3ImageError(`上传图片失败：HTTP ${putResp.status} ${t.slice(0, 200)}`);
+    }
+    if (info.session_key) {
+      const commitResp = await fetchImpl(`${apiHost}${COMMIT_PATH}`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ oids: [storeUri], success_oids: [storeUri], session_key: info.session_key, biz_type: 'image' }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!commitResp.ok) {
+        const t = await commitResp.text().catch(() => '');
+        throw new AgentV3ImageError(`提交图片上传结果失败：HTTP ${commitResp.status} ${t.slice(0, 200)}`);
+      }
+    }
+    return str(storeInfo.override_resource_id || storeUri);
+  };
+
+  return Promise.all(urls.map(uploadOne));
+}
+
 /**
  * 草稿 3 风格 required: true/false 归一为父级 required 数组（参考 raw-chat.ts）。
  */
@@ -119,31 +264,61 @@ function contentParts(content) {
   return [{ type: 'text', text: String(content) }];
 }
 
-function imageUrlOfPart(part) {
-  if (!isRecord(part)) return undefined;
-  if (typeof part.image_url === 'string' && part.image_url) return part.image_url;
-  if (isRecord(part.image_url) && typeof part.image_url.url === 'string') return part.image_url.url;
+function imageRefOfPart(part) {
+  if (!isRecord(part)) return null;
+  if (typeof part.image_url === 'string' && part.image_url) return { url: part.image_url };
+  if (isRecord(part.image_url) && typeof part.image_url.url === 'string' && part.image_url.url) {
+    return { url: part.image_url.url };
+  }
   const type = str(part.type).toLowerCase();
+  // Anthropic 图片块：{ type:'image', source:{ type:'base64', media_type, data } }
+  if (type === 'image' && isRecord(part.source)) {
+    const src = part.source;
+    if (src.type === 'base64' && typeof src.data === 'string' && src.data) {
+      const mime = str(src.media_type || src.mediaType || 'image/png');
+      return { url: `data:${mime};base64,${src.data}` };
+    }
+    if (typeof src.url === 'string' && src.url) return { url: src.url };
+  }
   if (IMAGE_PART_TYPES.has(type) || 'image_url' in part) {
     for (const k of ['url', 'image', 'data']) {
-      if (typeof part[k] === 'string' && part[k]) return part[k];
-      if (isRecord(part[k]) && typeof part[k].url === 'string') return part[k].url;
+      if (typeof part[k] === 'string' && part[k]) return { url: part[k] };
+      if (isRecord(part[k]) && typeof part[k].url === 'string' && part[k].url) return { url: part[k].url };
     }
   }
-  return undefined;
+  return null;
 }
 
-function renderContent(content, currentTurn) {
+/**
+ * 渲染文本内容。imageMode:
+ * - 'number'：按 collectImages 的顺序消费 imageSlots，已上传的图片留下 `[图片 #N]`
+ *   序号（N 为已上传图片里的序号，与 query 图片项顺序一致），未上传的（超出上限的
+ *   早前图片）退回占位说明；
+ * - 'throw'：当前轮图片缺少上传结果，显式抛错避免静默丢图；
+ * - 'placeholder'：历史/系统消息里的图片，替换为占位说明。
+ */
+function renderContent(content, imageMode, counter, imageSlots) {
   const pieces = [];
   for (const part of contentParts(content)) {
-    if (imageUrlOfPart(part) !== undefined) {
-      if (currentTurn) throw new AgentV3UnsupportedImageError();
-      pieces.push(HISTORICAL_IMAGE_PLACEHOLDER);
+    if (imageRefOfPart(part)) {
+      if (imageMode === 'throw') throw new AgentV3UnsupportedImageError();
+      if (imageMode === 'number' && counter) {
+        counter.n += 1;
+        const slot = Array.isArray(imageSlots) ? imageSlots[counter.n - 1] : null;
+        if (typeof slot === 'string' && slot) {
+          counter.uploaded += 1;
+          pieces.push(`[图片 #${counter.uploaded}]`);
+        } else {
+          pieces.push(HISTORICAL_IMAGE_PLACEHOLDER);
+        }
+      } else {
+        pieces.push(HISTORICAL_IMAGE_PLACEHOLDER);
+      }
       continue;
     }
     if (isRecord(part) && part.type === 'tool_result') {
       const inner = part.content;
-      pieces.push(typeof inner === 'string' ? inner : renderContent(inner, false));
+      pieces.push(typeof inner === 'string' ? inner : renderContent(inner, 'placeholder'));
       continue;
     }
     if (typeof part === 'string') { pieces.push(part); continue; }
@@ -188,41 +363,73 @@ function callNameMap(messages) {
   return map;
 }
 
-/**
- * 把 OpenAI / normalizeTraeMessages / Anthropic 转换后的消息压成 prompt + systemPrompt。
- * 当前轮图片抛 AgentV3UnsupportedImageError；历史图片替换为占位说明。
- */
-function flattenForAgentV3(messages) {
-  const systemTexts = [];
+function nonSystemTurns(messages) {
   const turns = [];
   for (const m of messages || []) {
     if (!m || typeof m !== 'object') continue;
     const role = str(m.role).trim().toLowerCase();
-    if (SYSTEM_ROLES.has(role)) {
-      const t = renderContent(m.content, false);
-      if (t) systemTexts.push(t);
-    } else {
-      turns.push({ ...m, _role: role || 'user' });
+    if (!SYSTEM_ROLES.has(role)) turns.push({ ...m, _role: role || 'user' });
+  }
+  return turns;
+}
+
+function currentTurnStart(turns) {
+  const last = turns[turns.length - 1];
+  if (!last || last._role !== 'user') return turns.length;
+  let start = turns.length - 1;
+  while (start > 0 && turns[start - 1]._role === 'user') start -= 1;
+  return start;
+}
+
+/**
+ * 收集所有 user 轮里的图片引用（按出现顺序）。
+ * 网关每次请求都是无状态任务（不带上游 history_id），多轮追问要看到早前图片，
+ * 必须把历史轮图片一并上传并随 query 下发；flatten 里的 `[图片 #N]` 序号与此顺序一致。
+ */
+function collectImages(messages) {
+  const urls = [];
+  for (const m of nonSystemTurns(messages)) {
+    if (m._role !== 'user') continue;
+    for (const part of contentParts(m.content)) {
+      const ref = imageRefOfPart(part);
+      if (ref) urls.push(ref.url);
     }
   }
+  return urls;
+}
+
+/**
+ * 把 OpenAI / normalizeTraeMessages / Anthropic 转换后的消息压成 prompt + systemPrompt。
+ * opts.imageIds 为已上传的图片 ID 数组（对应 collectImages 的顺序）：提供时所有 user 轮
+ * 图片在文本里替换为 `[图片 #N]` 序号、随 query 下发；未提供时遇到当前轮图片抛
+ * AgentV3UnsupportedImageError，历史图片替换为占位说明，避免静默丢图。
+ */
+function flattenForAgentV3(messages, opts = {}) {
+  const systemTexts = [];
+  for (const m of messages || []) {
+    if (!m || typeof m !== 'object') continue;
+    const role = str(m.role).trim().toLowerCase();
+    if (SYSTEM_ROLES.has(role)) {
+      const t = renderContent(m.content, 'placeholder');
+      if (t) systemTexts.push(t);
+    }
+  }
+  const turns = nonSystemTurns(messages);
   if (!turns.length) throw new Error('messages must contain a non-system message');
 
-  const last = turns[turns.length - 1];
-  let turnStart = turns.length;
-  if (last._role === 'user') {
-    turnStart = turns.length - 1;
-    while (turnStart > 0 && turns[turnStart - 1]._role === 'user') turnStart -= 1;
-  }
-
+  const hasImageIds = Array.isArray(opts.imageIds) && opts.imageIds.some((id) => typeof id === 'string' && id);
+  const counter = { n: 0, uploaded: 0 };
+  const turnStart = currentTurnStart(turns);
   const names = callNameMap(turns);
   const blocks = [];
   for (let i = 0; i < turns.length; i++) {
     const m = turns[i];
     const role = m._role;
     if (role === 'user') {
-      blocks.push(`User: ${renderContent(m.content, i >= turnStart)}`);
+      const mode = hasImageIds ? 'number' : (i >= turnStart ? 'throw' : 'placeholder');
+      blocks.push(`User: ${renderContent(m.content, mode, counter, opts.imageIds)}`);
     } else if (role === 'assistant') {
-      let block = `Assistant: ${renderContent(m.content, false)}`;
+      let block = `Assistant: ${renderContent(m.content, 'placeholder')}`;
       for (const c of callEntriesOf(m)) {
         const fn = callFnOf(c);
         const name = str(fn.name).trim();
@@ -234,13 +441,13 @@ function flattenForAgentV3(messages) {
     } else if (role === 'tool' || role === 'function') {
       const id = str(m.tool_call_id || m.call_id);
       const name = str(m.name || names.get(id)).trim();
-      blocks.push(`Tool result (call_id=${id}${name ? `, name=${name}` : ''}):\n${renderContent(m.content, false)}`);
+      blocks.push(`Tool result (call_id=${id}${name ? `, name=${name}` : ''}):\n${renderContent(m.content, 'placeholder')}`);
     } else {
-      blocks.push(`${role}: ${renderContent(m.content, false)}`);
+      blocks.push(`${role}: ${renderContent(m.content, 'placeholder')}`);
     }
   }
 
-  const prompt = last._role === 'user'
+  const prompt = turns[turns.length - 1]._role === 'user'
     ? blocks.join('\n\n')
     : '## Conversation Transcript\n\n' + blocks.join('\n\n')
       + '\n\nContinue directly from the latest tool outputs above. Do NOT re-read files already shown in the transcript unless they changed.';
@@ -302,7 +509,7 @@ function deriveConversationId(messages, scope) {
   let first = '';
   for (const m of messages || []) {
     if (m && str(m.role).toLowerCase() === 'user') {
-      first = renderContent(m.content, false);
+      first = renderContent(m.content, 'placeholder');
       if (first) break;
     }
   }
@@ -424,13 +631,22 @@ function buildAgentV3TaskBody(messages, model, options, authInfo) {
   const cfgName = String(opts.config_name || (modelOpts && modelOpts.config_name) || resolvedModel || '').replace(/@max$/i, '');
   if (!cfgName) throw new Error('agent-v3 请求缺少模型 config_name');
 
-  const { prompt, systemPrompt } = flattenForAgentV3(messages);
+  // opts.imageIds 与 collectImages(messages) 一一对齐：字符串=已上传的 image_id，
+  // null/空=该图未随本轮下发（超出上限的早前图片，文本里退回占位说明）。
+  const imageSlots = Array.isArray(opts.imageIds) ? opts.imageIds : null;
+  const imageIds = imageSlots ? imageSlots.filter((id) => typeof id === 'string' && id) : [];
+  const { prompt, systemPrompt } = flattenForAgentV3(messages, imageSlots ? { imageIds: imageSlots } : {});
   const uid = str(authInfo && authInfo.userId);
   const devices = (authInfo && authInfo.devices) || {};
   const deviceId = str(devices.deviceId);
   if (!uid) throw new Error('agent-v3 账号缺少 userId');
 
-  const query = JSON.stringify([{ type: 'text', data: { content: prompt } }]);
+  // 官方客户端 query 结构：文本项 + 图片项（图片先经 uploadImages 上传拿 image_id）。
+  const queryItems = [{ type: 'text', data: { content: prompt } }];
+  for (const id of imageIds) queryItems.push({ type: 'image', data: { image_id: id } });
+  const query = JSON.stringify(queryItems);
+  const userInputMessages = [{ type: 'text', text_content: prompt }];
+  for (const id of imageIds) userInputMessages.push({ type: 'image', image_id: id });
   const osVersion = devices.osVersion || process.env.TRAE_OS_VERSION || (process.platform === 'darwin' ? 'macOS' : 'Windows 11 Pro');
   const shell = process.platform === 'darwin' ? 'zsh' : process.platform === 'win32' ? 'powershell7+' : 'bash';
   const ideVersion = getAppVersion('cn');
@@ -461,7 +677,7 @@ function buildAgentV3TaskBody(messages, model, options, authInfo) {
     query,
     user_input: {
       id: crypto.randomBytes(12).toString('hex'),
-      messages: [{ type: 'text', text_content: prompt }],
+      messages: userInputMessages,
       query,
     },
     history_id_list: [],
@@ -817,9 +1033,16 @@ function translateAgentV3Stream(sourceBody, allowedNames) {
 
 module.exports = {
   AGENT_V3_PATH,
+  UPLOAD_PATH,
+  COMMIT_PATH,
+  IMAGE_MAX_BYTES,
+  IMAGE_MAX_COUNT,
   AgentV3UnsupportedImageError,
+  AgentV3ImageError,
   encryptAgentV3Body,
   decryptAgentV3Body,
+  uploadImages,
+  collectImages,
   buildAgentV3TaskBody,
   buildAgentV3Headers,
   translateAgentV3Stream,
