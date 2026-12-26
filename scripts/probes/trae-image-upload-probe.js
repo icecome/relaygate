@@ -84,17 +84,42 @@ function makePng(w, h, rgb) {
   if (!resp.ok) { console.log('BODY', (await resp.text()).slice(0, 500)); process.exit(1); }
 
   const out = agentV3.translateAgentV3Stream(resp.body, allowedNames);
+  // 打印上游事件类型分布，便于排查 thought 正文 / reasoning_content / chat_done 语义。
+  const eventTypes = [];
+  const [toClient, forProbe] = out.tee();
+  (async () => {
+    const reader = forProbe.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        for (const line of buf.split('\n')) {
+          if (line.startsWith('event: ')) eventTypes.push(line.slice(7).trim());
+        }
+        buf = buf.split('\n').pop();
+      }
+    } catch { /* 探针旁路失败不影响主判定 */ }
+  })();
+
   let text = '';
+  let reasoning = '';
   let errMsg = null;
   const handler = createStreamHandler((evt) => {
+    // 正文（evt.content）与思考（evt.reasoning）分开统计：思考里出现「红」不算看到图片。
     if (evt.type === 'text' && evt.content) text += evt.content;
+    else if (evt.type === 'text' && evt.reasoning) reasoning += evt.reasoning;
     else if (evt.type === 'error') errMsg = evt.message || 'stream error';
   });
   const feeder = createLineFeeder((line) => handler.feedLine(line));
-  await consumeStream(out, (chunk) => feeder.feed(chunk));
+  await consumeStream(toClient, (chunk) => feeder.feed(chunk));
   feeder.flush();
   handler.flushToolAccum();
+  console.log('events:', [...new Set(eventTypes)].join(', '));
   console.log('reply:', text.slice(0, 300));
+  console.log('reasoning:', reasoning.slice(0, 120));
   if (errMsg) console.log('stream error:', errMsg);
   console.log(text && /红|red/i.test(text) ? 'RESULT: OK（模型看到红色）' : 'RESULT: 未确认读到图片');
 })().catch((e) => { console.log('ERR', e && e.stack || e); process.exit(1); });
