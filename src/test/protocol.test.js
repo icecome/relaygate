@@ -279,6 +279,7 @@ trafficMod.logRequest = (entry) => logged.push(entry);
 // 上面三处打桩生效后才可以加载路由
 const anthropicRouter = require('../routes/anthropic');
 const responsesRouter = require('../routes/responses');
+const openaiRouter = require('../routes/openai');
 
 let baseUrl = null;
 let httpServer = null;
@@ -292,6 +293,7 @@ async function ensureServer() {
   app.use((req, res, next) => { req.platform = 'trae'; req.authKey = null; next(); });
   app.use(anthropicRouter);
   app.use(responsesRouter);
+  app.use(openaiRouter);
   httpServer = httpMod.createServer(app);
   await new Promise((r) => httpServer.listen(0, '127.0.0.1', r));
   baseUrl = `http://127.0.0.1:${httpServer.address().port}`;
@@ -694,6 +696,58 @@ t('/v1/messages：Anthropic 图片块保留为 image_url 块上行（不再被�
   const img = user.content.find((c) => c.type === 'image_url');
   assert.ok(img, `图片块应保留为 image_url，实际 ${JSON.stringify(user.content)}`);
   assert.strictEqual(img.image_url.url, 'data:image/png;base64,iVBORw0KGgo=');
+});
+
+t('/v1/messages：tool_result 里的图片块保留为 image_url（不再静默丢弃）', async () => {
+  upstreamStub.calls.length = 0;
+  upstreamStub.data = {
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  };
+  await post('/v1/messages', {
+    model: 'glm-5',
+    stream: false,
+    messages: [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'f', input: {} }] },
+      { role: 'user', content: [{
+        type: 'tool_result',
+        tool_use_id: 'c1',
+        content: [
+          { type: 'text', text: '截图' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+        ],
+      }] },
+    ],
+  });
+  const tool = upstreamStub.calls[0].messages.find((m) => m.role === 'tool');
+  assert.ok(tool, '应保留 tool 消息');
+  const img = tool.content.find((c) => c.type === 'image_url');
+  assert.ok(img, `tool_result 图片块应保留为 image_url，实际 ${JSON.stringify(tool.content)}`);
+  assert.strictEqual(img.image_url.url, 'data:image/png;base64,iVBORw0KGgo=');
+});
+
+t('流式图片上传失败：头未下发时如实回 HTTP 400 JSON（而非 SSE 错误帧）', async () => {
+  const imgErr = new Error('不支持的图片格式（仅支持 jpeg/png/gif/webp）');
+  imgErr.name = 'AgentV3ImageError';
+  imgErr.status = 400;
+  upstreamStub.error = imgErr;
+  const r = await post('/v1/chat/completions', {
+    model: 'glm-5',
+    stream: true,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,AA' } }] }],
+  });
+  delete upstreamStub.error;
+  assert.strictEqual(r.status, 400, `应回 400，实际 ${r.status}`);
+  assert.ok(r.contentType.includes('application/json'), `头未下发时应回 JSON，实际 ${r.contentType}`);
+  assert.strictEqual(JSON.parse(r.text).error.type, 'invalid_request_error');
+});
+
+t('/v1/responses：非流式 4xx 用 invalid_request_error（不伪装成 internal_error）', async () => {
+  upstreamStub.error = Object.assign(new Error('bad image'), { status: 400 });
+  const r = await post('/v1/responses', { model: 'glm-5', stream: false, input: 'hi' });
+  delete upstreamStub.error;
+  assert.strictEqual(r.status, 400);
+  assert.strictEqual(JSON.parse(r.text).error.type, 'invalid_request_error');
 });
 
 t('/v1/responses：input_image 块保留上行（不再被拼成纯文本丢弃）', async () => {

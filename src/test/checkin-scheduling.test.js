@@ -149,8 +149,9 @@ t('unfreezeIfHealthy(undefined/null) 返回 false 且不抛 SQLite 绑定错误'
   assert.strictEqual(pool.unfreezeIfHealthy('acct_not_exist_zzz'), false);
 });
 
-t('store.get(undefined) 在 node:sqlite 下确实抛错（证明防御点选对了）', () => {
-  assert.throws(() => store.get(undefined), /cannot be bound to SQLite parameter 1/);
+t('store.get(undefined/null) 返回 null，不把 SQLite 绑定差异泄漏给调用方', () => {
+  assert.strictEqual(store.get(undefined), null);
+  assert.strictEqual(store.get(null), null);
 });
 
 // ---------------------------------------------------------------- scheduleCatchup

@@ -188,7 +188,11 @@ async function readAll(stream) {
   await t('buildAgentV3TaskBody：imageIds 进入 query 与 user_input.messages，prompt 不再抛图片错', () => {
     const authInfo = { userId: 'u-1', token: 'tok', devices: { deviceId: 'dev-1' } };
     const { body } = agentV3.buildAgentV3TaskBody([
-      { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }] },
+      { role: 'user', content: [
+        { type: 'text', text: '看图' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,BB' } },
+      ] },
     ], 'glm-5.3-flash', { imageIds: ['img_1', 'img_2'] }, authInfo);
     const items = JSON.parse(body.query);
     assert.strictEqual(items[0].type, 'text');
@@ -201,6 +205,13 @@ async function readAll(stream) {
       { type: 'image', image_id: 'img_1' },
       { type: 'image', image_id: 'img_2' },
     ]);
+    // imageIds 与图片数量错位会破坏 [图片 #N] 与实际上行 image_id 的对齐
+    assert.throws(
+      () => agentV3.buildAgentV3TaskBody([
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }] },
+      ], 'glm-5.3-flash', { imageIds: ['img_1', 'img_2'] }, authInfo),
+      agentV3.AgentV3ImageError,
+    );
   });
 
   await t('llmUtilsChat：当前轮图片先上传再随 query 下发 image_id', async () => {
@@ -276,15 +287,66 @@ async function readAll(stream) {
     assert.ok(partial.prompt.includes('第二张\n[图片 #1]'), partial.prompt);
   });
 
-  await t('collectImages：按出现顺序收集所有 user 轮图片（历史轮也重传）', () => {
+  await t('collectImages：按出现顺序收集所有 user 轮与 tool 轮图片（历史轮也重传）', () => {
     const img = (u) => ({ type: 'image_url', image_url: { url: u } });
     const urls = agentV3.collectImages([
       { role: 'system', content: 'sys' },
       { role: 'user', content: [{ type: 'text', text: 'a' }, img('u1'), img('u2')] },
       { role: 'assistant', content: 'ok' },
       { role: 'user', content: [img('u3')] },
+      { role: 'tool', tool_call_id: 'c1', content: [{ type: 'text', text: '工具输出' }, img('u4')] },
     ]);
-    assert.deepStrictEqual(urls, ['u1', 'u2', 'u3']);
+    assert.deepStrictEqual(urls, ['u1', 'u2', 'u3', 'u4']);
+    // tool_result 里的图片同样进入 prompt 的 [图片 #N] 编号，顺序与 query 一致
+    const flat = agentV3.flattenForAgentV3([
+      { role: 'user', content: [img('u1')] },
+      { role: 'tool', tool_call_id: 'c1', content: [img('u2')] },
+    ], { imageIds: ['img_1', 'img_2'] });
+    assert.ok(flat.prompt.includes('[图片 #1]'));
+    assert.ok(flat.prompt.includes('[图片 #2]'));
+  });
+
+  await t('图片上传安全：拒绝内网 SSRF、非图片魔数、超限与畸形 commit', async () => {
+    const png = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+    png.writeUInt32BE(2, 16); png.writeUInt32BE(3, 20);
+    const dataUrl = `data:image/png;base64,${png.toString('base64')}`;
+    const opts = { fetch: async () => { throw new Error('should not fetch'); }, apiHost: 'https://mock.invalid', headers: {} };
+    await assert.rejects(() => agentV3.uploadImages(['http://127.0.0.1:8080/a.png'], { userId: 'u' }, opts), agentV3.AgentV3ImageError);
+    await assert.rejects(() => agentV3.uploadImages(['http://localhost/a.png'], { userId: 'u' }, opts), agentV3.AgentV3ImageError);
+    await assert.rejects(() => agentV3.uploadImages(['file:///etc/passwd'], { userId: 'u' }, opts), agentV3.AgentV3ImageError);
+    // 魔数伪装成 PNG，实际是 SVG/HTML
+    const fake = `data:image/png;base64,${Buffer.from('<svg onload=alert(1)>').toString('base64')}`;
+    await assert.rejects(() => agentV3.uploadImages([fake], { userId: 'u' }, opts), /不支持的图片格式/);
+    // 带参数的 data URL（n-02）
+    const paramUrl = `data:image/png;charset=utf-8;base64,${png.toString('base64')}`;
+    const calls = [];
+    const okFetch = async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith('/api/ide/v1/get_resource_upload_url')) {
+        return new Response(JSON.stringify({ data: { upload_hosts: ['upload.example'], store_infos: [{ store_uri: 'tos/x' }], session_key: 's' } }), { status: 200 });
+      }
+      if (url.startsWith('https://upload.example/')) return new Response('', { status: 200 });
+      if (url.endsWith('/api/ide/v1/commit_resource_upload_result')) return new Response('{"code":5001,"message":"commit denied"}', { status: 200 });
+      throw new Error('unexpected ' + url);
+    };
+    await assert.rejects(
+      () => agentV3.uploadImages([paramUrl], { userId: 'u' }, { ...opts, fetch: okFetch }),
+      /提交图片上传结果失败：code=5001/,
+    );
+    assert.strictEqual(calls.length, 3, '带参数 data URL 应完成 prep → PUT → commit 三步');
+    // 远程图片响应体超限时立即中断（M-S2）
+    const huge = Buffer.alloc(agentV3.IMAGE_MAX_BYTES + 1, 1);
+    const hugeFetch = async (url, init) => {
+      if (init && init.method === 'GET') {
+        return new Response(huge, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      throw new Error('should not upload oversized image');
+    };
+    await assert.rejects(
+      () => agentV3.uploadImages(['https://93.184.216.34/huge.png'], { userId: 'u' }, { ...opts, fetch: hugeFetch }),
+      /超过 2MB 上限/,
+    );
   });
 
   await t('llmUtilsChat：超过 5 张时只上传最近 5 张，早前图片退回占位', async () => {
