@@ -39,7 +39,16 @@ function blockToText(block) {
   if (block.type === 'text') return block.text || '';
   if (block.type === 'tool_result') {
     const c = block.content;
-    return Array.isArray(c) ? c.map((x) => (typeof x === 'string' ? x : x.text || '')).join('\n') : String(c || '');
+    if (Array.isArray(c)) {
+      return c.map((x) => {
+        if (typeof x === 'string') return x;
+        // 图片块由 anthropicToOpenAI 转成 image_url part 随 query 上传，
+        // 不在文本里重复占位，避免模型读到一条「未附上」的假说明。
+        if (x && x.type === 'image') return '';
+        return (x && x.text) || '';
+      }).join('\n');
+    }
+    return String(c || '');
   }
   return '';
 }
@@ -96,10 +105,21 @@ function anthropicToOpenAI(messages) {
             // 用户为这个循环付钱（参照项目对 RTK 的错误轨迹跳过有同源论证）。
             // 注意：这是**内部信号**，不能上行——Trae 协议没有这个字段，
             // 而实测未知字段会偶发 503。由 buildBody 在序列化前剥掉。
+            const parts = [];
+            const text = blockToText(b);
+            if (text) parts.push({ type: 'text', text });
+            // tool_result 里的图片块不能静默丢弃：转成 image_url 块随 tool 消息上行，
+            // 由 collectImages / uploadImages 上传后随 query 下发，模型才看得到。
+            if (Array.isArray(b.content)) {
+              for (const inner of b.content) {
+                const img = inner && inner.type === 'image' ? imageBlockToOpenAI(inner) : null;
+                if (img) parts.push(img);
+              }
+            }
             out.push({
               role: 'tool',
               tool_call_id: b.tool_use_id || '',
-              content: [{ type: 'text', text: blockToText(b) }],
+              content: parts.length ? parts : [{ type: 'text', text: '' }],
               ...(b.is_error === true ? { is_error: true } : {}),
             });
           } else {
@@ -418,17 +438,23 @@ router.post('/v1/messages', async (req, res) => {
     return;
   }
 
-  // ---- 流式分支（原行为，逐字保留） ----
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-  // 静默心跳：message_start 之后到首个上游事件之间同样可能静默数十秒，
-  // 成因与取值见 lib/sse-heartbeat.js。
-  const heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
-
-  // message_start
-  res.write(`data: ${JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`);
+  // ---- 流式分支 ----
+  // 头与 message_start 延迟到首个上游事件：图片上传/校验失败是请求侧 400，
+  // 尚未下发字节时可以正常回 HTTP 400 JSON 而不是 SSE error 帧。
+  let heartbeat = null;
+  let streamStarted = false;
+  const startStream = () => {
+    if (streamStarted) return;
+    streamStarted = true;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    // 静默心跳：message_start 之后到首个上游事件之间同样可能静默数十秒，
+    // 成因与取值见 lib/sse-heartbeat.js。
+    heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
+    res.write(`data: ${JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`);
+  };
 
   const out = exportAnthropic();
   let hadToolCall = false;
@@ -446,6 +472,7 @@ router.post('/v1/messages', async (req, res) => {
     let bytes = [];
     switch (evt.type) {
       case 'text':
+        startStream();
         if (anthropicTextBlock < 0) {
           anthropicTextBlock = anthropicNextBlock++;
           // 严格按 Anthropic 协议解析的客户端要求 index 对应的 start 帧先于
@@ -459,6 +486,7 @@ router.post('/v1/messages', async (req, res) => {
         bytes = bytes.concat(out.text(msgId, model, evt.content, evt.reasoning, anthropicTextBlock));
         break;
       case 'tool_call':
+        startStream();
         hadToolCall = true;
         toolCallCount += 1;
         bytes = out.toolCall(msgId, model, evt.call, anthropicNextBlock++);
@@ -505,6 +533,7 @@ router.post('/v1/messages', async (req, res) => {
       if (code != null) e.upstreamCode = code;
       throw e;
     }
+    startStream();
     if (!res.writableEnded) {
       // 结束原因：截断优先（避免客户端执行参数残缺的工具）。Anthropic 用
       // max_tokens 表达截断，tool_use 表达工具请求，end_turn 表达正常结束。
@@ -528,8 +557,14 @@ router.post('/v1/messages', async (req, res) => {
   } catch (err) {
     requestError = err.message;
     requestStatus = err.status && err.status >= 400 ? err.status : 500;
-    heartbeat.stop();
+    if (heartbeat) heartbeat.stop();
     if (!res.writableEnded) {
+      if (!res.headersSent) {
+        return res.status(requestStatus).json({
+          type: 'error',
+          error: { type: requestStatus === 429 ? 'overloaded_error' : 'api_error', message: err.message },
+        });
+      }
       // SSE 头已下发，无法改 HTTP 状态码：用事件类型区分「过载可重试」与「服务错误」
       const type = err.status === 429 ? 'overloaded_error' : 'api_error';
       res.write(`data: ${JSON.stringify({ type: 'error', error: { type, message: err.message } })}\n\n`);

@@ -618,6 +618,8 @@ router.post('/v1/chat/completions', async (req, res) => {
     max_tokens: effMaxTokens,
     seed: typeof seed === 'number' ? seed : undefined,
     stop: Array.isArray(stop) ? stop : undefined,
+    // 图片上传结果按请求共享：AUTO_CONTINUE 续写轮复用同一批 image_id，不重复上传。
+    imageCache: new Map(),
   };
   resolvedPlatformTag = resolved.platform;
 
@@ -636,20 +638,21 @@ router.post('/v1/chat/completions', async (req, res) => {
   } catch { /* 目录不可用：不启用兜底，安全降级为原行为 */ }
 
   if (stream !== false) {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
     /*
-     * 静默心跳。
-     *
-     * 头已下发之后到首个上游事件之间一个字节都不写，而这段静默由上游决定：
-     * 实测 p90 = 19s、p99 = 45s、max = 110s。TraeWork 的自定义模型经
-     * cloud_agent + 本地 custom-model-proxy 隧道回传，隧道上的「无进展」判据
-     * 会先在这段静默里踩线并抛 4054。补 `: ping` 注释帧把静默切碎，
-     * 客户端解析器一律忽略注释行，不改任何语义。见 lib/sse-heartbeat.js。
+     * 头延迟到首个上游事件才下发：图片上传/申请资源地址失败是请求侧 400，
+     * 此时响应头尚未写出，可以如实回 HTTP 400 JSON；一旦开始输出字节就
+     * 只能补 SSE error 帧。心跳在首帧写出时再挂，见 ensureStart。
      */
-    const heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
+    let heartbeat = null;
+    const startHeaders = () => {
+      if (res.headersSent) return;
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders();
+      // 静默心跳：见 lib/sse-heartbeat.js（p90 19s / p99 45s / max 110s）。
+      heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
+    };
 
     const out = exportOpenAI();
     let finished = false;
@@ -660,6 +663,7 @@ router.post('/v1/chat/completions', async (req, res) => {
     const ensureStart = () => {
       if (!started) {
         started = true;
+        startHeaders();
         write(out.start(completionId, model));
       }
     };
@@ -839,8 +843,16 @@ router.post('/v1/chat/completions', async (req, res) => {
       if (model && model !== 'auto' && isModelConfigError(err)) {
         availability.markUnavailable(model, err.message);
       }
-      heartbeat.stop();
+      if (heartbeat) heartbeat.stop();
       if (!res.writableEnded) {
+        if (!res.headersSent) {
+          // 图片上传/校验等请求侧错误在首帧之前暴露：如实回 HTTP 状态码与 JSON，
+          // 客户端才能识别是 400 请求错误而不是流中断。
+          const status = err.status && err.status >= 400 ? err.status : 500;
+          return res.status(status).json({
+            error: { message: err.message, type: status >= 500 ? 'internal_error' : 'invalid_request_error' },
+          });
+        }
         // SSE 头已下发，无法改状态码：code 传 429 让客户端识别为「过载可重试」
         write(out.error(completionId, model, err.upstreamCode ?? (err.status === 429 ? 429 : null), err.message));
         res.end();

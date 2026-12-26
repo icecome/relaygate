@@ -282,6 +282,10 @@ function parseSnapshotJson(raw) {
 }
 
 function get(id) {
+  // node:sqlite 从 Node 26 起允许 undefined 绑定为 NULL，旧版本会抛
+  // "Provided value cannot be bound to SQLite parameter 1"。这里统一返回 null，
+  // 让调用方（unfreezeIfHealthy 等）无需为运行时差异做兼容分支。
+  if (id === undefined || id === null) return null;
   const r = db().prepare('SELECT * FROM accounts WHERE id = ?').get(id);
   return r ? rowToDecrypted(r) : null;
 }

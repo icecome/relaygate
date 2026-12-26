@@ -37,11 +37,18 @@ function normalizeTraeMessages(messages) {
     // is_error 一并保留（内部信号）：它是「工具失败」的唯一标记，丢了模型会把
     // 错误轨迹当正常结果、重试同一次调用。该字段**不上行**，由 buildBody 剥掉。
     if (m.role === 'tool') {
-      const text = content.map((c) => (c && c.text != null ? c.text : JSON.stringify(c))).join('\n');
+      const parts = content.map((c) => {
+        if (!c || typeof c !== 'object') return { type: 'text', text: String(c == null ? '' : c) };
+        // tool_result 里的图片块转成 image_url，随上传链路走 query 下发，
+        // 避免被 JSON.stringify 变成一坨文本或静默丢弃。
+        if (c.type === 'image_url' || c.type === 'image') return c;
+        if (c.text != null) return { type: 'text', text: String(c.text) };
+        return { type: 'text', text: JSON.stringify(c) };
+      });
       out.push({
         role: 'tool',
         tool_call_id: m.tool_call_id || '',
-        content: [{ type: 'text', text }],
+        content: parts,
         ...(m.is_error === true ? { is_error: true } : {}),
       });
       continue;

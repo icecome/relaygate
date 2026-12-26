@@ -632,6 +632,7 @@ async function handleChat(req, res, ctx) {  const virtualId = ctx.model;
   // 渠道校验全灭时给可执行的提示：原始报文（Illegal API invocation…）对使用者
   // 没有任何指向性，而真正的动作是「更新客户端身份版本」或「改用其他平台」。
   const lastKind = classifyError(err);
+  const errorType = lastKind === 'request' ? 'invalid_request_error' : 'upstream_error';
   const channelBlocked = lastKind === 'channel';
   // 账号受限全灭：动作是「换账号/等冷却」，而不是重试或续期——受限不在
   // 调用方能解，继续打只会加重账号画像。
@@ -652,7 +653,7 @@ async function handleChat(req, res, ctx) {  const virtualId = ctx.model;
   if (sink.headersSent) {
     try {
       if (gate) gate.discardHeld();
-      sink.write(`data: ${JSON.stringify({ error: { message: errMessage, type: 'upstream_error', code: err.upstreamCode ?? err.code ?? (err.status === 429 ? 429 : null) } })}\n\n`);
+      sink.write(`data: ${JSON.stringify({ error: { message: errMessage, type: errorType, code: err.upstreamCode ?? err.code ?? (err.status === 429 ? 429 : null) } })}\n\n`);
       sink.write('data: [DONE]\n\n');
     } catch { /* ignore */ }
     if (!res.writableEnded) res.end();
@@ -663,7 +664,7 @@ async function handleChat(req, res, ctx) {  const virtualId = ctx.model;
     // 否则只能拿到一句 message，无法程序化处理（上游错误码走 upstreamCode）。
     error: {
       message: errMessage,
-      type: 'upstream_error',
+      type: errorType,
       ...(err.code ?? err.upstreamCode) != null ? { code: err.code ?? err.upstreamCode } : {},
     },
   });

@@ -117,17 +117,25 @@ router.post('/v1/responses', async (req, res) => {
   const responseId = `resp_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 
   if (stream) {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
-    sseWrite(res, 'response.created', {
-      type: 'response.created',
-      response: { id: responseId, status: 'in_progress', model },
-    });
-    // 静默心跳：response.created 之后到首个 output_text.delta 之间可能静默数十秒，
-    // 成因与取值见 lib/sse-heartbeat.js。
-    const heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
+    // 头与 response.created 延迟到首个上游事件：图片上传/校验失败尚未下发字节，
+    // 可如实回 HTTP 400 JSON，避免客户端把请求侧错误当成流中断。
+    let heartbeat = null;
+    let streamStarted = false;
+    const startStream = () => {
+      if (streamStarted) return;
+      streamStarted = true;
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders();
+      sseWrite(res, 'response.created', {
+        type: 'response.created',
+        response: { id: responseId, status: 'in_progress', model },
+      });
+      // 静默心跳：response.created 之后到首个 output_text.delta 之间可能静默数十秒，
+      // 成因与取值见 lib/sse-heartbeat.js。
+      heartbeat = attachSseHeartbeat(res, { intervalMs: config.sseHeartbeatMs });
+    };
 
     let lastUsage = null;
     try {
@@ -142,7 +150,8 @@ router.post('/v1/responses', async (req, res) => {
       let firstRaw = '';
       const handler = createStreamHandler((evt) => {
         sawEvent = true;
-        if (evt.type === 'text' && evt.content) {
+        if (evt.type === 'text' && (evt.content || evt.reasoning)) {
+          startStream();
           sseWrite(res, 'response.output_text.delta', {
             type: 'response.output_text.delta',
             delta: evt.content,
@@ -180,11 +189,12 @@ router.post('/v1/responses', async (req, res) => {
         e.code = 'UPSTREAM_NOT_STREAM';
         throw e;
       }
+      startStream();
       sseWrite(res, 'response.completed', {
         type: 'response.completed',
         response: { id: responseId, status: 'completed', model, account_id: accountId || null },
       });
-      heartbeat.stop();
+      if (heartbeat) heartbeat.stop();
       res.end();
       logRequest({
         endpoint: '/v1/responses', method: 'POST', model, account: accountId, status: 200,
@@ -196,7 +206,12 @@ router.post('/v1/responses', async (req, res) => {
     } catch (err) {
       // 流内错误经 handler 抛出，这里回灌账号池触发冷却/轮换
       const status = err.status && err.status >= 400 ? err.status : 500;
-      heartbeat.stop();
+      if (heartbeat) heartbeat.stop();
+      if (!res.headersSent) {
+        return res.status(status).json({
+          error: { message: err.message, type: status >= 500 ? 'internal_error' : 'invalid_request_error' },
+        });
+      }
       sseWrite(res, 'response.failed', {
         type: 'response.failed',
         response: {
@@ -245,7 +260,9 @@ router.post('/v1/responses', async (req, res) => {
   } catch (err) {
     const status = err.status && err.status >= 400 ? err.status : 500;
     logRequest({ endpoint: '/v1/responses', method: 'POST', model, status, durationMs: Date.now() - startedAt, error: err.message });
-    res.status(status).json({ error: { message: err.message, type: 'internal_error' } });
+    res.status(status).json({
+      error: { message: err.message, type: status >= 500 ? 'internal_error' : 'invalid_request_error' },
+    });
   }
 });
 
