@@ -232,8 +232,20 @@ function useAgentV3Transport(authInfo, options) {
   if (options && options.transport === 'llm_utils_chat') return false;
   const edition = String((authInfo && (authInfo._edition || authInfo.edition)) || '').toLowerCase();
   if (edition === 'workbuddy') return false;
-  const regionRaw = authInfo && (authInfo.userRegion && authInfo.userRegion.region !== undefined
-    ? authInfo.userRegion.region : authInfo.userRegion);
+  // userRegion 可能是对象、纯字符串，或 JSON 字符串（官方客户端落盘形态：
+  // '{"region":"CN","_aiRegion":"CN"}'）；不解析 JSON 字符串会让 region
+  // 变成整段 JSON 文本，region !== 'CN' 从而误判为非 CN 账号、退回旧通道。
+  let regionObj = authInfo && authInfo.userRegion;
+  if (typeof regionObj === 'string') {
+    const trimmed = regionObj.trim();
+    if (trimmed.startsWith('{')) {
+      try { regionObj = JSON.parse(trimmed); } catch { regionObj = trimmed; }
+    } else {
+      regionObj = trimmed;
+    }
+  }
+  const regionRaw = regionObj && typeof regionObj === 'object' && regionObj.region !== undefined
+    ? regionObj.region : regionObj;
   const region = String(regionRaw || '').toUpperCase();
   if (region && region !== 'CN' && edition !== 'cn') return false;
   return edition === 'cn' || region === 'CN' || (!edition && !region && mode === 'agent_v3');
@@ -268,8 +280,10 @@ async function readUpstreamError(resp, pathLabel) {
  * stream=false 返回 { data, function, logId }。
  */
 async function llmUtilsChat(messages, model, stream, options = {}) {
-  // 同一账号内的重试（如 4011 抽样拒单）复用已上传的 image_id，避免重复上传。
-  let imageUploadCache = null;
+  // 图片上传缓存按 URL 维度复用：同一请求内的重试（4011 抽样拒单）与
+  // AUTO_CONTINUE 续写轮共用，避免同一张图被反复上传。调用方可通过
+  // options.imageCache（Map<url,image_id>）跨 llmUtilsChat 调用共享。
+  const imageUploadCache = options.imageCache instanceof Map ? options.imageCache : new Map();
   return retryWithBackoff(async () => {
     const authInfo = await auth.ensureAuth(options.accountId);
     const useV3 = useAgentV3Transport(authInfo, options);
@@ -283,17 +297,18 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
       if (imageUrls.length) {
         // 上游单轮最多 5 张：超限时保留最近的 5 张，早前图片在文本里退回占位说明
         // （slots 与 collectImages 一一对齐，null 表示该图本轮未随 query 下发）。
-        const key = imageUrls.join('\n');
-        if (!imageUploadCache || imageUploadCache.key !== key) {
-          const keep = imageUrls.slice(-agentV3.IMAGE_MAX_COUNT);
-          const ids = await agentV3.uploadImages(keep, authInfo, {
+        const keep = imageUrls.slice(-agentV3.IMAGE_MAX_COUNT);
+        const missing = keep.filter((u) => !imageUploadCache.has(u));
+        if (missing.length) {
+          const ids = await agentV3.uploadImages(missing, authInfo, {
             apiHost: auth.getApiHost(authInfo),
             headers: baseHeaders,
           });
-          const slots = new Array(imageUrls.length - keep.length).fill(null).concat(ids);
-          imageUploadCache = { key, slots };
+          missing.forEach((u, i) => imageUploadCache.set(u, ids[i]));
         }
-        v3Options = { ...options, imageIds: imageUploadCache.slots };
+        const ids = keep.map((u) => imageUploadCache.get(u));
+        const slots = new Array(imageUrls.length - keep.length).fill(null).concat(ids);
+        v3Options = { ...options, imageIds: slots };
       }
     }
     const built = useV3 ? agentV3.buildAgentV3TaskBody(messages, model, v3Options, authInfo) : null;
@@ -478,10 +493,6 @@ async function llmUtilsChat(messages, model, stream, options = {}) {
     // 调用方显式传入时优先（测试用 maxRetries:0 禁用重试，不能被子配置覆盖）。
     maxRetries: options.maxRetries ?? config.maxRetries,
     baseDelay: options.retryBaseDelay ?? config.retryBaseDelay,
-    classify: (err) => {
-      if (err && err.code === 'UPSTREAM_STREAM_ERROR') return 'other';
-      return null;
-    },
   });
 }
 

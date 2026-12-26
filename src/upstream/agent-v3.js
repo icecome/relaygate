@@ -12,6 +12,8 @@
  * 非流式聚合和全部路由层解析逻辑，不改动下游接口。
  */
 const crypto = require('crypto');
+const dns = require('dns');
+const net = require('net');
 const { getAppVersion, getIdeVersion } = require('../lib/version-defaults');
 
 const AGENT_V3_PATH = '/api/agent/v3/create_agent_task';
@@ -22,9 +24,11 @@ const HISTORICAL_IMAGE_PLACEHOLDER = '[历史图片（本轮未随请求附上�
 const SYSTEM_ROLES = new Set(['system', 'developer']);
 const IMAGE_PART_TYPES = new Set(['image_url', 'image', 'input_image']);
 // 官方客户端（ai-modules-chat / solo-lite）单轮最多 5 张；图片上传前会压到 ≤ 1MB，
-// 校验上限 20MB。网关不做压缩，取 5MB 作保守上限（再大的图请客户端自行压缩）。
-const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+// 校验上限 20MB。网关不做压缩，单张取 2MB 保守上限：5 张 base64 后约 13.4MB，
+// 仍落在默认 16MiB 请求体上限内（5MB/张会到 33MB，入口先被 413 拒收）。
+const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 const IMAGE_MAX_COUNT = 5;
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 
 class AgentV3UnsupportedImageError extends Error {
   constructor() {
@@ -116,11 +120,122 @@ function crc32Hex(buf) {
 }
 
 function parseDataUrl(url) {
-  const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(url);
+  // 兼容 data:image/png;charset=utf-8;base64,... 这类带参数的 data URL。
+  const m = /^data:([^,]*),(.*)$/s.exec(url);
   if (!m) return null;
-  const mime = m[1] || 'image/png';
-  const data = m[2] ? Buffer.from(m[3], 'base64') : Buffer.from(decodeURIComponent(m[3]), 'utf8');
+  const meta = m[1].split(';');
+  const mime = (meta[0] || 'image/png').trim().toLowerCase() || 'image/png';
+  const isBase64 = meta.slice(1).some((x) => x.trim().toLowerCase() === 'base64');
+  let data;
+  try {
+    data = isBase64 ? Buffer.from(m[2], 'base64') : Buffer.from(decodeURIComponent(m[2]), 'utf8');
+  } catch {
+    throw new AgentV3ImageError('data URL 编码非法');
+  }
   return { mime, data };
+}
+
+/** 按魔数识别图片类型；只接受官方客户端白名单内的格式。 */
+function sniffImageMime(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 6) {
+    const sig = buf.subarray(0, 6).toString('ascii');
+    if (sig === 'GIF87a' || sig === 'GIF89a') return 'image/gif';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+/** 拒绝回环/私网/链路本地/未指定地址，防 SSRF。 */
+function isPrivateIp(addr) {
+  const ip = String(addr || '').toLowerCase();
+  if (net.isIPv4(ip)) {
+    const p = ip.split('.').map(Number);
+    if (p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const v = ip.replace(/^\[|\]$/g, '');
+    if (v === '::' || v === '::1') return true;
+    if (v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe80')) return true;
+    const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v);
+    if (m) return isPrivateIp(m[1]);
+    return false;
+  }
+  return true;
+}
+
+function isPrivateHostname(host) {
+  const h = String(host || '').toLowerCase();
+  return !h || h === 'localhost' || h.endsWith('.localhost') || h === 'ip6-localhost';
+}
+
+async function assertSafeImageUrl(urlStr) {
+  let u;
+  try { u = new URL(urlStr); } catch { throw new AgentV3ImageError('图片地址不是合法 URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new AgentV3ImageError('图片只支持 data URL 或 http(s) 链接');
+  }
+  if (u.username || u.password) throw new AgentV3ImageError('图片地址不允许携带凭据');
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (isPrivateHostname(host)) throw new AgentV3ImageError('图片地址不允许指向本机或内网');
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new AgentV3ImageError('图片地址不允许指向本机或内网');
+    return;
+  }
+  let addrs;
+  try { addrs = await dns.promises.lookup(host, { all: true }); } catch {
+    throw new AgentV3ImageError(`图片域名解析失败：${host}`);
+  }
+  if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) {
+    throw new AgentV3ImageError('图片地址解析到内网或保留地址');
+  }
+}
+
+/** 读取响应体并在超限时立即中断，避免远程大图把内存打满。 */
+async function readLimitedBody(resp, maxBytes) {
+  const cl = resp.headers.get('content-length');
+  if (cl != null && Number.isFinite(Number(cl)) && Number(cl) > maxBytes) {
+    throw new AgentV3ImageError(`图片超过 ${maxBytes / 1024 / 1024}MB 上限`);
+  }
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > maxBytes) throw new AgentV3ImageError(`图片超过 ${maxBytes / 1024 / 1024}MB 上限`);
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new AgentV3ImageError(`图片超过 ${maxBytes / 1024 / 1024}MB 上限`);
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* already closed */ }
+  }
+  return Buffer.concat(chunks);
+}
+
+async function fetchOrImageError(fetchImpl, url, init, label) {
+  try {
+    return await fetchImpl(url, init);
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    throw new AgentV3ImageError(`${label}：${msg}`);
+  }
 }
 
 /** 只读 PNG / JPEG 的宽高；其余格式返回 null（上游允许不带 scale_param）。 */
@@ -141,6 +256,22 @@ function imageSizeOf(buf) {
       i += 2 + len;
     }
   }
+  if (buf.length >= 10) {
+    const sig = buf.subarray(0, 6).toString('ascii');
+    if (sig === 'GIF87a' || sig === 'GIF89a') {
+      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+  }
+  if (buf.length >= 30 && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+    && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    const fourcc = buf.subarray(12, 16).toString('ascii');
+    if (fourcc === 'VP8X') return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+    if (fourcc === 'VP8 ') return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    if (fourcc === 'VP8L' && buf.length >= 25) {
+      const b = buf.readUInt32LE(21);
+      return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1 };
+    }
+  }
   return null;
 }
 
@@ -150,10 +281,22 @@ async function loadImageBytes(url, fetchImpl) {
   const dataUrl = parseDataUrl(s);
   if (dataUrl) return dataUrl;
   if (!/^https?:\/\//i.test(s)) throw new AgentV3ImageError('图片只支持 data URL 或 http(s) 链接');
-  const resp = await fetchImpl(s, { method: 'GET', signal: AbortSignal.timeout(60000) });
+  await assertSafeImageUrl(s);
+  const resp = await fetchOrImageError(fetchImpl, s, {
+    method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(60000),
+  }, '图片下载失败');
+  if (resp.status >= 300 && resp.status < 400) {
+    throw new AgentV3ImageError(`图片下载失败：HTTP ${resp.status}（不允许重定向）`);
+  }
   if (!resp.ok) throw new AgentV3ImageError(`图片下载失败：HTTP ${resp.status}`);
-  const data = Buffer.from(await resp.arrayBuffer());
-  const mime = str(resp.headers.get('content-type') || 'image/png').split(';')[0].trim() || 'image/png';
+  let data;
+  try {
+    data = await readLimitedBody(resp, IMAGE_MAX_BYTES);
+  } catch (e) {
+    if (e instanceof AgentV3ImageError) throw e;
+    throw new AgentV3ImageError(`图片读取失败：${e && e.message ? e.message : e}`);
+  }
+  const mime = str(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   return { mime, data };
 }
 
@@ -173,18 +316,30 @@ async function uploadImages(imageUrls, authInfo, opts = {}) {
   const jsonHeaders = { ...baseHeaders, 'Content-Type': 'application/json' };
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 60000;
 
-  const uploadOne = async (url) => {
+  const uploaded = [];
+  // 逐张处理（最多 5 张）：先完成全部校验与 PUT，再统一 commit，避免部分失败时
+  // 已 commit 的图片成为上游孤儿，也避免 5 张图同时打 15 个请求。
+  for (const url of urls) {
     const loaded = await loadImageBytes(url, fetchImpl);
     if (loaded.data.length > IMAGE_MAX_BYTES) {
       throw new AgentV3ImageError(`单张图片超过 ${IMAGE_MAX_BYTES / 1024 / 1024}MB 上限`);
+    }
+    // 类型以魔数为准：data URL / Content-Type 都可伪造（svg/html 不能被当图片上行）。
+    const sniffed = sniffImageMime(loaded.data);
+    if (!sniffed || !ALLOWED_IMAGE_MIMES.has(sniffed)) {
+      throw new AgentV3ImageError('不支持的图片格式（仅支持 jpeg/png/gif/webp）');
+    }
+    const declared = loaded.mime || sniffed;
+    if (declared && declared !== 'application/octet-stream' && !ALLOWED_IMAGE_MIMES.has(declared)) {
+      throw new AgentV3ImageError(`不支持的图片类型：${declared}`);
     }
     const size = imageSizeOf(loaded.data) || { width: 0, height: 0 };
     const target = `${crypto.randomUUID().replace(/-/g, '')}_${size.width}x${size.height}.trae`;
     const prepBody = { targets: [target], biz_type: 'image' };
     if (size.width > 0 && size.height > 0) prepBody.scale_param = { width: size.width, height: size.height };
-    const prepResp = await fetchImpl(`${apiHost}${UPLOAD_PATH}`, {
+    const prepResp = await fetchOrImageError(fetchImpl, `${apiHost}${UPLOAD_PATH}`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify(prepBody), signal: AbortSignal.timeout(timeoutMs),
-    });
+    }, '申请图片上传地址失败');
     const prepText = await prepResp.text().catch(() => '');
     if (!prepResp.ok) throw new AgentV3ImageError(`申请图片上传地址失败：HTTP ${prepResp.status} ${prepText.slice(0, 200)}`);
     let prep;
@@ -199,35 +354,52 @@ async function uploadImages(imageUrls, authInfo, opts = {}) {
     if (!uploadHost || !storeUri) throw new AgentV3ImageError('申请图片上传地址返回缺少 upload_hosts/store_infos');
     const putUrl = `https://${uploadHost}/${storeUri.replace(/^\//, '')}`;
     const putHeaders = {
-      'Content-Type': loaded.mime || 'application/octet-stream',
+      'Content-Type': sniffed,
       'Content-CRC32': crc32Hex(loaded.data),
     };
     if (storeInfo.auth) putHeaders.Authorization = str(storeInfo.auth);
     const uid = str(authInfo && authInfo.userId);
     if (uid) putHeaders['X-Storage-U'] = encodeURIComponent(uid);
-    const putResp = await fetchImpl(putUrl, {
+    const putResp = await fetchOrImageError(fetchImpl, putUrl, {
       method: 'PUT', headers: putHeaders, body: loaded.data, signal: AbortSignal.timeout(timeoutMs),
-    });
+    }, '上传图片失败');
     if (!putResp.ok) {
       const t = await putResp.text().catch(() => '');
       throw new AgentV3ImageError(`上传图片失败：HTTP ${putResp.status} ${t.slice(0, 200)}`);
     }
-    if (info.session_key) {
-      const commitResp = await fetchImpl(`${apiHost}${COMMIT_PATH}`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({ oids: [storeUri], success_oids: [storeUri], session_key: info.session_key, biz_type: 'image' }),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!commitResp.ok) {
-        const t = await commitResp.text().catch(() => '');
-        throw new AgentV3ImageError(`提交图片上传结果失败：HTTP ${commitResp.status} ${t.slice(0, 200)}`);
+    uploaded.push({
+      storeUri,
+      overrideId: str(storeInfo.override_resource_id || storeUri),
+      sessionKey: info.session_key || '',
+    });
+  }
+
+  for (const item of uploaded) {
+    if (!item.sessionKey) continue;
+    const commitResp = await fetchOrImageError(fetchImpl, `${apiHost}${COMMIT_PATH}`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ oids: [item.storeUri], success_oids: [item.storeUri], session_key: item.sessionKey, biz_type: 'image' }),
+      signal: AbortSignal.timeout(timeoutMs),
+    }, '提交图片上传结果失败');
+    const commitText = await commitResp.text().catch(() => '');
+    if (!commitResp.ok) {
+      throw new AgentV3ImageError(`提交图片上传结果失败：HTTP ${commitResp.status} ${commitText.slice(0, 200)}`);
+    }
+    if (commitText) {
+      try {
+        const j = JSON.parse(commitText);
+        if (j && j.code != null && Number(j.code) !== 0) {
+          throw new AgentV3ImageError(`提交图片上传结果失败：code=${j.code} ${str(j.message).slice(0, 200)}`);
+        }
+      } catch (e) {
+        if (e instanceof AgentV3ImageError) throw e;
+        // 非 JSON 成功响应（例如空正文/纯文本）不阻断；HTTP 层已成功。
       }
     }
-    return str(storeInfo.override_resource_id || storeUri);
-  };
+  }
 
-  return Promise.all(urls.map(uploadOne));
+  return uploaded.map((item) => item.overrideId);
 }
 
 /**
@@ -382,14 +554,14 @@ function currentTurnStart(turns) {
 }
 
 /**
- * 收集所有 user 轮里的图片引用（按出现顺序）。
+ * 收集所有 user 轮与 tool 轮里的图片引用（按出现顺序）。
  * 网关每次请求都是无状态任务（不带上游 history_id），多轮追问要看到早前图片，
  * 必须把历史轮图片一并上传并随 query 下发；flatten 里的 `[图片 #N]` 序号与此顺序一致。
  */
 function collectImages(messages) {
   const urls = [];
   for (const m of nonSystemTurns(messages)) {
-    if (m._role !== 'user') continue;
+    if (m._role !== 'user' && m._role !== 'tool' && m._role !== 'function') continue;
     for (const part of contentParts(m.content)) {
       const ref = imageRefOfPart(part);
       if (ref) urls.push(ref.url);
@@ -441,7 +613,8 @@ function flattenForAgentV3(messages, opts = {}) {
     } else if (role === 'tool' || role === 'function') {
       const id = str(m.tool_call_id || m.call_id);
       const name = str(m.name || names.get(id)).trim();
-      blocks.push(`Tool result (call_id=${id}${name ? `, name=${name}` : ''}):\n${renderContent(m.content, 'placeholder')}`);
+      blocks.push(`Tool result (call_id=${id}${name ? `, name=${name}` : ''}):\n`
+        + renderContent(m.content, hasImageIds ? 'number' : 'placeholder', counter, opts.imageIds));
     } else {
       blocks.push(`${role}: ${renderContent(m.content, 'placeholder')}`);
     }
@@ -634,6 +807,14 @@ function buildAgentV3TaskBody(messages, model, options, authInfo) {
   // opts.imageIds 与 collectImages(messages) 一一对齐：字符串=已上传的 image_id，
   // null/空=该图未随本轮下发（超出上限的早前图片，文本里退回占位说明）。
   const imageSlots = Array.isArray(opts.imageIds) ? opts.imageIds : null;
+  if (imageSlots) {
+    // slots 必须与 collectImages 一一对齐：错位会让 [图片 #N] 与实际上行的
+    // image_id 指向不同图片，模型看到的图与文本说明不符。
+    const collected = collectImages(messages);
+    if (imageSlots.length !== collected.length) {
+      throw new AgentV3ImageError(`imageIds 数量（${imageSlots.length}）与消息图片数量（${collected.length}）不一致`);
+    }
+  }
   const imageIds = imageSlots ? imageSlots.filter((id) => typeof id === 'string' && id) : [];
   const { prompt, systemPrompt } = flattenForAgentV3(messages, imageSlots ? { imageIds: imageSlots } : {});
   const uid = str(authInfo && authInfo.userId);

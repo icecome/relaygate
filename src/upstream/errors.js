@@ -52,6 +52,11 @@ const CODE_LIMITER_REQUEST_ERROR = RACCOON_ERR.limiterRequestError;
  */
 const CODE_RE = /"code"\s*:\s*(\d{4,9})/;
 
+/** 传输层错误码（模块级单一事实源，避免每次分类重建 Set）。 */
+const NETWORK_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT',
+]);
+
 /** 模型在当前 function 下不可用。 */
 const CODE_MODEL_UNAVAILABLE = TRAE_ERR.modelUnavailable;
 /** WorkBuddy 侧「模型服务不存在 / 后端类型不支持」的业务码。 */
@@ -172,10 +177,7 @@ function classifyError(err) {
   if (err.status === 401 || err.status === 403) return 'auth';
   // 上游 SSE 内嵌 error 事件（HTTP 200）时，错误码只能靠 err.upstreamCode 携带
   if (err.status === 429 || RATE_LIMIT_CODES.some((c) => msg.includes(String(c)))) return 'rate_limit';
-  const networkCodes = new Set([
-    'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT',
-  ]);
-  if (networkCodes.has(err.code) || networkCodes.has(err.cause && err.cause.code)) return 'network';
+  if (NETWORK_CODES.has(err.code) || NETWORK_CODES.has(err.cause && err.cause.code)) return 'network';
   return 'other';
 }
 
